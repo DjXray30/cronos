@@ -1,0 +1,54 @@
+# ==============================================================================
+# 06_api_specification.yaml — SUPERSEDED
+# ==============================================================================
+#
+# This file previously contained a hand-maintained OpenAPI 3.1 YAML specification.
+#
+# Per ADR (d) in 01_architecture_and_stack_decision_record.md, the project now
+# auto-generates the OpenAPI specification from Go handler code annotations using
+# `swaggo` (github.com/swaggo/swag). Manual YAML maintenance has been eliminated
+# to prevent specification drift and reclaim engineering time.
+#
+# The canonical API contract is defined inline in the Go source code via swaggo
+# annotations on each HTTP handler function. Running `swag init` produces the
+# generated docs/swagger.json and docs/swagger.yaml artifacts at build time.
+#
+# This file is retained as a placeholder to preserve the artifact numbering
+# scheme referenced by AGENTS.md and the traceability matrix.
+#
+# ## Endpoint Summary (for reference; canonical source is Go handler annotations)
+#
+# | Method | Path                      | Description                                | Traced FR     |
+# |--------|---------------------------|--------------------------------------------|---------------|
+# | POST   | /api/v1/workflows         | Submit a new Workflow (JSON DAG)           | FR-01, FR-09  |
+# | GET    | /api/v1/workflows/{id}    | Query Workflow status and child Tasks      | FR-10         |
+
+# | GET    | /api/v1/health            | Health/readiness check                     | FR-23         |
+#
+# ## Idempotency
+#
+# All POST /workflows requests require an `Idempotency-Key` header (UUID).
+# Duplicate submissions return HTTP 200 with the existing Workflow (FR-18).
+#
+# ## Error Codes
+#
+# Error responses use a standard envelope:
+#   { "error_code": "<code>", "message": "<description>", "details": {} }
+#
+# Supported error_code values:
+#   invalid-graph | cycle-detected | internal-error |
+#   not-found | bad-request
+#
+# ## Limits
+#
+# Workflows are strictly bounded by a "Maximum Node Count" (e.g., 10,000 tasks)
+# and a "Maximum DAG Depth" (e.g., 50 levels) enforced during validation.
+#
+# ## Generation Command
+#
+#   go install github.com/swaggo/swag/cmd/swag@latest
+#   swag init -g cmd/cronos/main.go -o docs/
+#
+# The generated docs/swagger.yaml replaces this file as the machine-readable
+# API contract for client SDK generation and contract testing.
+# ==============================================================================

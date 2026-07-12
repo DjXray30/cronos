@@ -1,0 +1,132 @@
+# Test Plan and Test Cases
+
+## 1. Test Strategy
+
+The testing strategy for Cronos strictly targets correctness, distributed concurrency safety, and the deterministic nature of state transitions. Due to the solo-developer constraint, the focus is on high-leverage automated testing utilizing standard Go tooling and containerized integration environments, rather than manual QA.
+
+*   **Unit Testing:** Focuses on pure functions and stateless logic. Key targets include the DAG cycle-detection algorithm (`validate_workflow_graph`), exponential backoff time calculations, strict failure cascading, and payload validation. Implemented using Go's standard `testing` package via table-driven tests.
+*   **Integration Testing:** Validates the critical contract between the Go application and the PostgreSQL datastore. Executes against ephemeral databases spun up via Testcontainers. Tests cover atomic SQL transactions, cascading relational updates, the Active Reaper execution, and PostgreSQL `LISTEN`/`NOTIFY` reactive task acquisition.
+*   **Concurrency/Race Testing:** Validates strict serializability and prevents double-execution. Employs Go's `goroutines` and `sync.WaitGroup` to intentionally create high-contention scenarios (e.g., Thundering Herd problem) against the `FOR UPDATE SKIP LOCKED` primitive.
+*   **API-Contract Testing:** Ensures the REST endpoints comply with the `swaggo`-generated OpenAPI specification. Validates `Idempotency-Key` deduplication, correct HTTP status codes, and UUID format enforcement.
+*   **Load/Scale Testing:** Uses load generation tools (e.g., `k6` or `hey`) to simulate N concurrent workers acquiring and committing. Validates the NFR of < 200ms p95 latency under scale, ensuring the system doesn't experience transaction blockages or lock exhaustion.
+*   **Chaos Testing (Toxiproxy):** Deterministic, Jepsen-style chaos tests using Toxiproxy to simulate network partitions. Validates lease expiry under partition, fencing token rejection of stale commits, and Active Reaper reclamation under adverse network conditions. Proves strict serializability and recovery semantics mathematically.
+*   **Graceful Shutdown Testing:** Validates `SIGTERM`/`SIGINT` signal handling, in-flight Task draining, and heartbeat-derived `context.Context` cancellation behavior.
+
+## 2. Test Cases Matrix
+
+| ID | Category | Preconditions | Steps | Expected Result | Traced ID(s) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **TC-01** | Concurrency / Race | System contains exactly 1 `Eligible` Task. | Spawn N concurrent goroutines to simultaneously execute the `SKIP LOCKED` claim query for the single Task. | Exactly 1 goroutine successfully returns a claimed `lease_token`. (N-1) queries return zero rows. Task state is `Claimed`. | FR-03, NFR-01 |
+| **TC-02** | Integration / Lifecycle | Worker A holds a Lease on Task 1. Task 1 is `Claimed`. | 1. Worker A fails to heartbeat. <br>2. Active Reaper executes after Lease expiry. <br>3. Worker B executes `SKIP LOCKED` claim query. | Reaper transitions Task 1 to `Eligible` with `lease_token=NULL`. Worker B successfully claims Task 1 and receives a new `lease_token`. | FR-04, NFR-02 |
+| **TC-03** | Integration / Stale Commit | Task 1 was claimed by Worker A, expired, and reclaimed by Worker B. | Worker A attempts database commit transaction using its original, expired `lease_token`. | Transaction fails due to mismatched lease token (0 rows affected). Task remains `Claimed` by Worker B. | FR-06 |
+| **TC-04** | Unit / API | No existing workflow. | Client submits `POST /api/v1/workflows` with a JSON payload where Task A depends on Task B, and Task B depends on Task A. | API returns HTTP 400 Bad Request (`cycle-detected`). Database state remains completely unmodified; no partial workflow is inserted. | FR-01 |
+| **TC-05** | Integration / Submission | No existing workflow. | Client submits `POST /api/v1/workflows` with a valid, acyclic JSON payload (Task A -> Task B). | API returns HTTP 201 Created. Workflow and Tasks are durably persisted in the Datastore with initial state `Pending`. | FR-09 |
+| **TC-06** | Unit / Idempotency | Worker has successfully completed Task 1's external side effect but crashed before commit. | 1. Lease expires. Task 1 reverts to `Eligible`. <br>2. Worker re-claims Task 1 and re-executes the payload. | Re-execution succeeds safely without duplicate data or corruption, relying strictly on the idempotent payload design. | FR-07 |
+| **TC-07** | Reserved/Deprecated | | | | |
+| **TC-08** | Load / Scale | Database seeded with 10,000 `Eligible` Tasks. (Hardware baseline: standard 2-core GitHub Actions runner) | 1. Execute `EXPLAIN ANALYZE` on atomic claim query. <br>2. Scale up concurrent Workers to 20. | 1. Query planner utilizes Index-Only Scan. <br>2. Claim throughput scales. P95 latency < 200ms. | NFR-03 |
+| **TC-09** | Reserved/Deprecated | | | | |
+| **TC-10** | Integration / Observability | Worker successfully processes Task A. | Execute Task A and query Jaeger for traces. | OpenTelemetry trace emitted with `workflow_id` mapped to OTel root Trace ID. Task execution wrapped in a child Span. Structured JSON log emitted containing Trace ID and Span ID. | NFR-04 |
+| **TC-11** | Unit / Eligibility | Prerequisite Tasks reach Succeeded state. | Worker evaluates DAG. | Dependent tasks are advanced from Pending to Eligible. A `NOTIFY task_eligible` is issued. | FR-02, FR-13 |
+| **TC-12** | Integration / Heartbeat | Worker A executes DB lease extension query. | Worker A issues heartbeat with valid lease token. | `expires_at` is extended by `LEASE_TTL_SECONDS`. | FR-05 |
+| **TC-13** | Unit / Cascade | Prerequisite Task reaches Failed state. | Worker evaluates DAG. | Dependent tasks are deterministically transitioned to Failed. | FR-11 |
+| **TC-14** | Integration / LISTEN-NOTIFY | Worker daemon is idle, listening on `task_eligible` channel. | A Task transitions to `Eligible`, issuing `NOTIFY task_eligible`. | Worker wakes from `LISTEN`, executes `SKIP LOCKED` claim query, and successfully acquires the Task. | FR-13 |
+| **TC-15** | Load / Horizontal Scale | Multiple Worker processes deployed. | Concurrently execute workflows and task claims. | System safely handles concurrent transactions without deadlocks or double-execution. | FR-15 |
+| **TC-16** | End-to-End / Scale | Submit a 1,000-task DAG with stubbed (zero-latency) worker payloads at the maximum allowed size (256KB). (Hardware baseline: standard 2-core GitHub Actions runner) | Measure total workflow completion time across 5 concurrent workers. | Workflow completes in < 60s, proving Worker DAG evaluation throughput. | NFR-03 |
+| **TC-17** | Integration / API | Client generates UUID `123e4567-e89b-12d3-a456-426614174000`. | Client submits two identical `POST /api/v1/workflows` requests concurrently using `123e4567-e89b-12d3-a456-426614174000`. | First request returns 201 Created. Second request returns 200 OK with the existing representation without duplicate submission. | FR-18 |
+| **TC-18** | Integration / Retry | Task fails on first attempt. | Worker executes database fail transaction. | Task state becomes `Eligible`, `next_eligible_at` increases via exponential backoff formula. | FR-19 |
+| **TC-19** | Reserved/Deprecated | | | | |
+| **TC-20** | Reserved/Deprecated | | | | |
+| **TC-21** | Integration / Execution | Worker successfully processes Task with a JSON result. | Worker executes direct DB commit transaction including `result_payload`. | Task transitions to `Succeeded` and the `result_payload` is durably persisted in `tasks`. | FR-22 |
+| **TC-22** | Integration / API | System is running. | Client calls `GET /api/v1/health`. | API returns 200 OK indicating gateway and DB connectivity are healthy. | FR-23 |
+| **TC-23** | Load / Stability | Database `max_connections` is artificially constrained. | Spawn 500 concurrent workers acquiring via `LISTEN`/`NOTIFY` + `SKIP LOCKED`. | System enforces `DB_MAX_OPEN_CONNS` pool limits. Excess requests queue safely or timeout, but database does not crash from connection exhaustion. | NFR-03 |
+| **TC-24** | Integration / Execution | Worker fails to process Task. | Worker executes direct DB fail transaction. | Task transitions to `Failed` (or `Eligible` if retries remain), and failure is recorded. | FR-11, FR-19 |
+| **TC-25** | Manual Release Validation | Database provisioned with standard autovacuum settings. | Run continuous, high-throughput task claims and commits for 24+ hours locally via Docker Compose. | PostgreSQL autovacuum prevents catastrophic performance degradation of `SKIP LOCKED` index scans; p95 claim latency remains stable. | NFR-03 |
+| **TC-26** | Integration / Workflow State | All child tasks for a Workflow succeed, or a child task permanently fails. | Worker executes final task transition. | The parent Workflow state automatically transitions to Succeeded or Failed based on the terminal states of its child tasks. | FR-24 |
+| **TC-27** | Unit / API | No existing workflow. | Client submits `POST /api/v1/workflows` with a JSON payload where Task A declares a dependency on Task C, which does not exist in the payload. | API returns HTTP 400 Bad Request (`invalid-graph`). Database state remains completely unmodified. | FR-01 |
+| **TC-28** | Chaos / Toxiproxy | Worker A holds a Lease on Task 1. Toxiproxy proxy sits between Worker A and PostgreSQL. | 1. Inject network partition via Toxiproxy (sever Worker A ↔ DB connectivity). <br>2. Worker A's heartbeat fails; heartbeat-derived `context.Context` is cancelled. <br>3. Lease expires. Active Reaper reverts Task 1 to `Eligible`. <br>4. Worker B claims and completes Task 1. <br>5. Remove Toxiproxy partition. <br>6. Worker A attempts stale commit. | Worker A's commit is rejected (0 rows affected, fencing token mismatch). Task 1 is `Succeeded` via Worker B. Zero double-execution. | NFR-01, NFR-02, NFR-09 |
+| **TC-29** | Chaos / Toxiproxy | Worker A holds a Lease on Task 1. Toxiproxy configured with latency injection. | 1. Inject 5s latency on Worker A ↔ DB connection via Toxiproxy. <br>2. Worker A's heartbeat times out. <br>3. Verify heartbeat-derived `context.Context` cancels the in-flight payload. | Payload execution is terminated. Worker A does not attempt a stale commit. Lease naturally expires and is reclaimed. | NFR-09, NFR-10 |
+| **TC-30** | Integration / Graceful Shutdown | Worker is executing a Claimed Task. | Send `SIGTERM` to Worker process. | Worker stops accepting new claims, waits for in-flight Task execution to complete (up to `SHUTDOWN_TIMEOUT_SECONDS`), commits the result, and exits cleanly. | NFR-10 |
+| **TC-31** | Integration / Graceful Shutdown | Worker is executing a long-running Task exceeding `SHUTDOWN_TIMEOUT_SECONDS`. | Send `SIGTERM` to Worker process. | Worker stops accepting new claims, waits `SHUTDOWN_TIMEOUT_SECONDS`, then force-exits. Task lease expires and is reclaimed by Active Reaper. | NFR-10 |
+| **TC-32** | Integration / Resilient HTTP | Worker executes outgoing webhook to a downstream service. | 1. Downstream service returns HTTP 503 on first 2 attempts. <br>2. Downstream service returns HTTP 200 on 3rd attempt. | Worker retries with jittered exponential backoff. `Idempotency-Key` header is injected on all attempts. Task eventually succeeds. | NFR-09 |
+| **TC-33** | Integration / Resilient HTTP | Worker executes outgoing webhook; heartbeat-derived context cancelled mid-request. | 1. Simulate heartbeat failure during outgoing HTTP call. <br>2. `context.Context` is cancelled. | Outgoing HTTP request is immediately aborted. Worker does not attempt commit. | NFR-09, NFR-10 |
+| **TC-34** | Chaos / Toxiproxy | Worker is idle. Toxiproxy sits between Worker and DB. | 1. Sever `LISTEN` connection via Toxiproxy. <br>2. Insert `Eligible` Task directly into DB. <br>3. Wait 30s. | The 30s fallback sweep successfully acquires and executes the Task despite the dropped `LISTEN` connection. | NFR-11 |
+| **TC-35** | E2E / Smoke | System is completely shut down. | 1. Run `docker compose up -d`. <br>2. Poll `GET /api/v1/health` until 200 OK. <br>3. Submit test workflow via `POST /api/v1/workflows`. <br>4. Assert success. | Topology boots correctly. Workflow executes successfully end-to-end. | NFR-07 |
+| **TC-36** | Integration / Traceability | Worker successfully claims a Task. | Worker executes `SKIP LOCKED` claim query providing its unique `worker_id`. | Task transitions to `Claimed`, and the `worker_id` column is populated with the acquiring Worker's identity. | FR-25 |
+| **TC-37** | Load / Isolation | Database connection pools are segregated (heartbeat pool vs. acquisition pool). | Spawn 500 concurrent workers acquiring via `LISTEN`/`NOTIFY` + `SKIP LOCKED` while Worker A attempts to heartbeat an existing lease. | Peak acquisition contention exhausts the primary acquisition pool, but Worker A's heartbeat successfully executes via the dedicated micro-pool without timeout or lease expiration. | FR-05, NFR-03 |
+| **TC-38** | Load / Scale | Active Reaper embedded in every Worker Daemon. | Provision 50+ concurrent workers and measure PostgreSQL CPU utilization and `pg_stat_activity` lock wait times. | `SKIP LOCKED` reaper query remains efficient under high baseline contention without causing a "thundering herd" or severe lock contention. | NFR-03 |
+| **TC-39** | Integration / API | Workflow is durably persisted. | Client calls `GET /api/v1/workflows/{id}` with the Workflow ID. | API returns HTTP 200 OK with the full Workflow state and constituent Task states matching the Datastore. | FR-10 |
+| **TC-40** | Load / Scale | Deploy 10 Workers. Submit 100 Highly-Eligible Tasks continuously for 2 hours. | Run continuous claim and commit cycle via a load generator or script. Monitor database logs and Jaeger traces. | Zero double-execution faults are observed during the 2-hour stress test. | NFR-12 |
+## 3. Performance Baseline Script (k6)
+
+The following `k6` script provides a reproducible baseline for NFR-03 (latency under scale), simulating Workflow submissions. Execute this within the GitHub Actions runner (standard 2-core hardware baseline).
+
+```javascript
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+import { uuidv4 } from 'https://jslib.k6.io/k6-utils/1.4.0/index.js';
+
+export const options = {
+  vus: 100, // Virtual Users
+  duration: '30s',
+  thresholds: {
+    http_req_duration: ['p(95)<200'], // NFR-03: p95 latency < 200ms
+  },
+};
+
+export default function () {
+  const payload = JSON.stringify({
+    tasks: [{ id: `t_${__VU}_${__ITER}`, name: "load-test", payload: {} }]
+  });
+  
+  const headers = { 
+    'Content-Type': 'application/json',
+    'Idempotency-Key': uuidv4()
+  };
+  
+  const res = http.post('http://localhost:8080/api/v1/workflows', payload, { headers });
+  
+  check(res, {
+    'is status 201': (r) => r.status === 201,
+  });
+  sleep(0.1);
+}
+```
+
+## 4. Native Go Benchmark for Concurrent Acquisition and Commit
+
+The following native Go benchmark strictly validates the < 200ms latency NFR (NFR-03) for the core `SKIP LOCKED` task acquisition and commit cycles under concurrent load. This runs directly against a seeded test database.
+
+```go
+func BenchmarkConcurrentClaimAndCommit(b *testing.B) {
+	// Setup: Seed database with b.N Eligible tasks
+	db := setupSeededDB(b, b.N)
+	defer db.Close()
+
+	b.ResetTimer()
+	
+	// Simulate highly concurrent Workers
+	b.RunParallel(func(pb *testing.PB) {
+		workerID := uuid.New().String()
+		for pb.Next() {
+			start := time.Now()
+			
+			// 1. Claim Task
+			task, err := claimTask(db, workerID)
+			if err != nil {
+				b.Fatalf("Claim failed: %v", err)
+			}
+			
+			// 2. Commit Task
+			err = commitTask(db, task.ID, task.LeaseToken, workerID)
+			if err != nil {
+				b.Fatalf("Commit failed: %v", err)
+			}
+			
+			duration := time.Since(start)
+			if duration > 200*time.Millisecond {
+				b.Errorf("Latency exceeded 200ms NFR: %v", duration)
+			}
+		}
+	})
+}
+```

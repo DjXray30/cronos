@@ -1,0 +1,105 @@
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editor and IDE files
+.acm/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*~
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.kubeconfig
+
+# Logs
+*.log
+logs/
+log/
+
+# Go build outputs
+bin/
+dist/
+build/
+coverage/
+*.out
+*.test
+*.prof
+*.coverprofile
+coverage.out
+cover.out
+cpu.prof
+mem.prof
+
+# Go workspace
+go.work.sum
+
+# Dependency vendor (uncomment if not committing vendor/)
+# vendor/
+
+# Tool caches
+.gocache/
+.gomodcache/
+.golangci.yml.cache/
+.golangci-lint.cache/
+.gosec/
+.govulncheck/
+.cache/
+
+# Python
+__pycache__/
+*.egg-info/
+.venv/
+
+# Test artifacts
+testdata/tmp/
+test-results/
+
+# Generated documentation (uncomment if generated at build time)
+# docs/
+# swagger.json
+# swagger.yaml
+
+# Docker
+.docker/
+docker-compose.override.yml
+
+# PostgreSQL
+postgres-data/
+pgdata/
+*.sql.gz
+
+# Observability
+otel-data/
+jaeger-data/
+
+# Toxiproxy
+toxiproxy-data/
+
+# Temporary files
+tmp/
+temp/
+reply.md
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Runtime files
+*.pid
+*.pid.lock
+*.sock

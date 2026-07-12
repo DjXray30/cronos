@@ -1,0 +1,285 @@
+name: Cronos SDLC Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  GO_VERSION: '1.26'
+
+jobs:
+  lint-and-static-analysis:
+    name: Lint & Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+      
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v3
+        with:
+          version: latest
+          args: --timeout=5m
+
+  unit-tests:
+    # Traced: FR-01, FR-02, FR-07, FR-11
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-static-analysis
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Run Unit Tests
+        run: go test -v -short -race ./...
+
+  integration-and-concurrency-tests:
+    # Traced: FR-03, FR-04, FR-05, FR-06, FR-09, FR-10, FR-13, FR-15, FR-18, FR-19, FR-22, FR-23, FR-24, FR-25, NFR-01, NFR-02, NFR-03, NFR-04, NFR-10
+    name: Integration & Concurrency Tests
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: cronos
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: "postgres://user:password@localhost:5432/cronos?sslmode=disable"
+      DB_MAX_OPEN_CONNS: "10"
+      API_HOST: "127.0.0.1"
+      API_PORT: "8080"
+      REAPER_INTERVAL_SECONDS: "1"
+      LEASE_TTL_SECONDS: "3"
+      HEARTBEAT_INTERVAL_SECONDS: "1"
+      MAX_TASK_ATTEMPTS: "3"
+      LOG_LEVEL: "error"
+      LOG_FORMAT: "text"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://localhost:4317"
+      OTEL_SERVICE_NAME: "cronos"
+      LISTEN_FALLBACK_SWEEP_SECONDS: "2"
+      SHUTDOWN_TIMEOUT_SECONDS: "3"
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Wait for PostgreSQL
+        run: |
+          until pg_isready -h localhost -p 5432 -U user; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+
+      - name: Run Integration and Concurrency Tests
+        run: go test -v -tags=integration,concurrency -race ./...
+
+      - name: Run Load/Scale Tests (NFR-03 Validation)
+        run: |
+          go run main.go --role=api &
+          go run main.go --role=worker &
+          go run main.go --role=worker &
+          sleep 5
+          for i in {1..1000}; do
+            curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Content-Type: application/json" -H "Idempotency-Key: $(uuidgen)" -d '{"tasks":[{"id":"t1","name":"load-test","payload":{}}]}' http://localhost:8080/api/v1/workflows &
+            if [[ $(jobs -r -p | wc -l) -ge 100 ]]; then wait -n; fi
+          done
+          wait
+
+  chaos-tests:
+    # Traced: NFR-01, NFR-02, NFR-09, NFR-10, NFR-11
+    name: Toxiproxy Chaos Tests
+    runs-on: ubuntu-latest
+    needs: integration-and-concurrency-tests
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: cronos
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      toxiproxy:
+        image: ghcr.io/shopify/toxiproxy:latest
+        ports:
+          - 8474:8474
+          - 15432:15432
+    env:
+      DATABASE_URL: "postgres://user:password@localhost:15432/cronos?sslmode=disable"
+      DB_MAX_OPEN_CONNS: "10"
+      API_HOST: "127.0.0.1"
+      API_PORT: "8080"
+      LEASE_TTL_SECONDS: "3"
+      HEARTBEAT_INTERVAL_SECONDS: "1"
+      MAX_TASK_ATTEMPTS: "3"
+      LOG_LEVEL: "error"
+      LOG_FORMAT: "text"
+      REAPER_INTERVAL_SECONDS: "1"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://localhost:4317"
+      OTEL_SERVICE_NAME: "cronos"
+      LISTEN_FALLBACK_SWEEP_SECONDS: "2"
+      SHUTDOWN_TIMEOUT_SECONDS: "3"
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Configure Toxiproxy
+        run: |
+          curl -s -X POST http://localhost:8474/proxies -d '{
+            "name": "postgres",
+            "listen": "0.0.0.0:15432",
+            "upstream": "postgres:5432"
+          }'
+
+      - name: Run Chaos Tests (TC-28, TC-29, TC-34)
+        run: go test -v -tags=chaos -race ./...
+
+  security-and-dependency-scan:
+    # Traced: NFR-08
+    name: Security & Dependency Scan
+    runs-on: ubuntu-latest
+    needs: chaos-tests
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run Dependency Vulnerability Scan
+        run: govulncheck ./...
+
+      - name: Run gosec (AST Security Scan)
+        uses: securego/gosec@master
+        with:
+          args: ./...
+
+  build-and-containerize:
+    name: Build & Containerize
+    runs-on: ubuntu-latest
+    needs: security-and-dependency-scan
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}/cronos:latest
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/cronos:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/cronos:buildcache,mode=max
+
+  deploy:
+    # Traced: NFR-07
+    name: Deploy to Single-Node Cluster (Docker Compose)
+    runs-on: ubuntu-latest
+    needs: build-and-containerize
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Deploy via SSH to Target Host
+        uses: appleboy/ssh-action@master
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          DB_MAX_OPEN_CONNS: "50"
+          API_HOST: "0.0.0.0"
+          API_PORT: "8080"
+          LEASE_TTL_SECONDS: "30"
+          HEARTBEAT_INTERVAL_SECONDS: "10"
+          MAX_TASK_ATTEMPTS: "3"
+          LOG_LEVEL: "info"
+          LOG_FORMAT: "json"
+          REAPER_INTERVAL_SECONDS: "5"
+          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ secrets.PROD_OTEL_ENDPOINT }}
+          OTEL_SERVICE_NAME: "cronos"
+          LISTEN_FALLBACK_SWEEP_SECONDS: "30"
+          SHUTDOWN_TIMEOUT_SECONDS: "30"
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          envs: DATABASE_URL,DB_MAX_OPEN_CONNS,API_HOST,API_PORT,LEASE_TTL_SECONDS,HEARTBEAT_INTERVAL_SECONDS,MAX_TASK_ATTEMPTS,LOG_LEVEL,LOG_FORMAT,REAPER_INTERVAL_SECONDS,OTEL_EXPORTER_OTLP_ENDPOINT,OTEL_SERVICE_NAME,LISTEN_FALLBACK_SWEEP_SECONDS,SHUTDOWN_TIMEOUT_SECONDS
+          script: |
+            echo "Deploying Cronos via Docker Compose on Local Single-Node Cluster target..."
+            
+            export DATABASE_URL=$DATABASE_URL
+            export DB_MAX_OPEN_CONNS=$DB_MAX_OPEN_CONNS
+            export API_HOST=$API_HOST
+            export API_PORT=$API_PORT
+            export LEASE_TTL_SECONDS=$LEASE_TTL_SECONDS
+            export HEARTBEAT_INTERVAL_SECONDS=$HEARTBEAT_INTERVAL_SECONDS
+            export MAX_TASK_ATTEMPTS=$MAX_TASK_ATTEMPTS
+            export LOG_LEVEL=$LOG_LEVEL
+            export LOG_FORMAT=$LOG_FORMAT
+            export REAPER_INTERVAL_SECONDS=$REAPER_INTERVAL_SECONDS
+            export OTEL_EXPORTER_OTLP_ENDPOINT=$OTEL_EXPORTER_OTLP_ENDPOINT
+            export OTEL_SERVICE_NAME=$OTEL_SERVICE_NAME
+            export LISTEN_FALLBACK_SWEEP_SECONDS=$LISTEN_FALLBACK_SWEEP_SECONDS
+            export SHUTDOWN_TIMEOUT_SECONDS=$SHUTDOWN_TIMEOUT_SECONDS
+
+            # Assumes target host has repository cloned at /opt/cronos
+            cd /opt/cronos
+            docker compose pull
+            docker compose up -d
