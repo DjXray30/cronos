@@ -4,7 +4,6 @@ Thumbs.db
 Desktop.ini
 
 # Editor and IDE files
-.acm/
 .idea/
 .vscode/*
 !.vscode/extensions.json

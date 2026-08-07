@@ -56,6 +56,11 @@ The testing strategy for Cronos strictly targets correctness, distributed concur
 | **TC-38** | Load / Scale | Active Reaper embedded in every Worker Daemon. | Provision 50+ concurrent workers and measure PostgreSQL CPU utilization and `pg_stat_activity` lock wait times. | `SKIP LOCKED` reaper query remains efficient under high baseline contention without causing a "thundering herd" or severe lock contention. | NFR-03 |
 | **TC-39** | Integration / API | Workflow is durably persisted. | Client calls `GET /api/v1/workflows/{id}` with the Workflow ID. | API returns HTTP 200 OK with the full Workflow state and constituent Task states matching the Datastore. | FR-10 |
 | **TC-40** | Load / Scale | Deploy 10 Workers. Submit 100 Highly-Eligible Tasks continuously for 2 hours. | Run continuous claim and commit cycle via a load generator or script. Monitor database logs and Jaeger traces. | Zero double-execution faults are observed during the 2-hour stress test. | NFR-12 |
+| **TC-41** | Unit / Entrypoint | System compiled as single binary. | Execute `go run cmd/cronos/main.go --role=api`. | Process starts, logs "starting cronos" with role "api", and runs until terminated. | FR-001, FR-002, FR-003, SC-001 |
+| **TC-42** | Unit / Entrypoint | System compiled as single binary. | Execute `go run cmd/cronos/main.go --role=worker`. | Process starts, logs "starting cronos" with role "worker", and runs until terminated. | FR-001, FR-002, FR-003, SC-002 |
+| **TC-43** | Unit / Entrypoint | System running in either API or Worker role. | Send `SIGINT` or `SIGTERM` to process. | Process logs shutdown signal and exits cleanly with code 0. | FR-005, FR-006, SC-003 |
+| **TC-44** | Unit / Entrypoint | System compiled as single binary. | Execute without flag or with invalid role (e.g., `--role=invalid`). | Process rejects input, prints error and valid options to stderr, and exits with non-zero code. | FR-004, SC-004 |
+
 ## 3. Performance Baseline Script (k6)
 
 The following `k6` script provides a reproducible baseline for NFR-03 (latency under scale), simulating Workflow submissions. Execute this within the GitHub Actions runner (standard 2-core hardware baseline).
