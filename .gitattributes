@@ -1,0 +1,126 @@
+# =============================================================================
+# .gitattributes
+# Go + PostgreSQL + Docker/Compose + OpenTelemetry/Jaeger + slog + Toxiproxy
+# Cross-platform: Windows / Linux / macOS
+# =============================================================================
+
+# -----------------------------------------------------------------------
+# Default: let Git auto-detect text vs binary; normalize text to LF
+# -----------------------------------------------------------------------
+* text=auto eol=lf
+
+# -----------------------------------------------------------------------
+# Go source and module files
+# -----------------------------------------------------------------------
+*.go               text eol=lf diff=golang
+go.mod             text eol=lf
+go.sum             text eol=lf linguist-generated=true
+go.work            text eol=lf
+go.work.sum        text eol=lf linguist-generated=true
+
+# Generated/mocked/protobuf Go code — exclude from diffs & language stats
+**/*.pb.go         text eol=lf linguist-generated=true -diff
+**/*_grpc.pb.go    text eol=lf linguist-generated=true -diff
+**/*.gen.go        text eol=lf linguist-generated=true -diff
+**/*_gen.go        text eol=lf linguist-generated=true -diff
+**/mock_*.go       text eol=lf linguist-generated=true -diff
+**/zz_generated*.go text eol=lf linguist-generated=true -diff
+
+# Vendored dependencies — never diffed, excluded from language stats
+vendor/**          linguist-vendored -diff
+vendor/modules.txt text eol=lf linguist-generated=true
+
+# Go test fixtures — byte-exact, no EOL/charset conversion
+testdata/**        -text -diff
+
+# -----------------------------------------------------------------------
+# Shell / build scripts — force LF so shebangs survive on Windows checkouts
+# -----------------------------------------------------------------------
+*.sh               text eol=lf
+*.bash             text eol=lf
+Makefile           text eol=lf
+makefile           text eol=lf
+GNUmakefile        text eol=lf
+*.mk               text eol=lf
+
+# Native Windows scripts — must keep CRLF
+*.bat              text eol=crlf
+*.cmd              text eol=crlf
+*.ps1              text eol=crlf
+
+# -----------------------------------------------------------------------
+# Docker / Docker Compose
+# -----------------------------------------------------------------------
+Dockerfile            text eol=lf
+Dockerfile.*          text eol=lf
+*.dockerfile          text eol=lf
+.dockerignore         text eol=lf
+docker-compose.yml    text eol=lf
+docker-compose.*.yml  text eol=lf
+compose.yml           text eol=lf
+compose.*.yml         text eol=lf
+
+# -----------------------------------------------------------------------
+# Config: OTel Collector, Jaeger, Toxiproxy, app/env config
+# -----------------------------------------------------------------------
+*.yml              text eol=lf
+*.yaml             text eol=lf
+*.json             text eol=lf
+*.toml             text eol=lf
+*.ini              text eol=lf
+*.conf             text eol=lf
+*.env              text eol=lf
+.env.*             text eol=lf
+
+# -----------------------------------------------------------------------
+# SQL / PostgreSQL (schema, migrations, seeds)
+# -----------------------------------------------------------------------
+*.sql              text eol=lf
+*.psql             text eol=lf
+
+# -----------------------------------------------------------------------
+# Protocol Buffers (common alongside OTel/gRPC)
+# -----------------------------------------------------------------------
+*.proto            text eol=lf
+
+# -----------------------------------------------------------------------
+# Docs
+# -----------------------------------------------------------------------
+*.md               text eol=lf diff=markdown linguist-documentation
+*.mdx              text eol=lf diff=markdown linguist-documentation
+*.txt              text eol=lf
+LICENSE            text eol=lf -linguist-documentation
+LICENSE.*          text eol=lf -linguist-documentation
+NOTICE             text eol=lf
+AUTHORS            text eol=lf
+CHANGELOG.md       text eol=lf diff=markdown
+
+# -----------------------------------------------------------------------
+# Misc project/text files
+# -----------------------------------------------------------------------
+*.xml              text eol=lf
+.editorconfig      text eol=lf
+.gitignore         text eol=lf
+.gitattributes     text eol=lf export-ignore
+
+# -----------------------------------------------------------------------
+# Binary / certificate / key material — never touch line endings
+# -----------------------------------------------------------------------
+*.png              binary
+*.jpg              binary
+*.jpeg             binary
+*.gif              binary
+*.ico              binary
+*.webp             binary
+*.pdf              binary
+*.zip              binary
+*.gz               binary
+*.tar              binary
+*.tgz              binary
+*.7z               binary
+*.pem              binary
+*.crt              binary
+*.key              binary
+*.p12              binary
+*.pfx              binary
+*.der              binary

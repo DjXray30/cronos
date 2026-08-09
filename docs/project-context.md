@@ -2,7 +2,7 @@
 
 ## Architecture & Tooling
 *   **System**: Decentralized work-coordination engine, at-least-once execution.
-*   **Stack**: Go >=1.24, PostgreSQL >=17 (datastore only, no external lock managers), Docker Compose (local single-node cluster MVP).
+*   **Stack**: Go >=1.25, PostgreSQL >=17 (datastore only, no external lock managers), Docker Compose (local single-node cluster MVP).
 *   **Execution**: Single modular binary (`cronos --role=api`, `cronos --role=worker`). Traps `SIGTERM`/`SIGINT` for graceful shutdown.
 *   **Observability**: OpenTelemetry tracing (Jaeger via OTLP), structured JSON logging (`slog`). Root Trace ID = `workflow_id`. Logs enriched with Trace/Span IDs.
 *   **API Framework**: `net/http`. Contract auto-generated from code annotations using `swaggo` (`swag init -g cmd/cronos/main.go -o docs/`). No manual YAML maintenance.

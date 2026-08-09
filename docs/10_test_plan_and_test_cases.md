@@ -60,6 +60,8 @@ The testing strategy for Cronos strictly targets correctness, distributed concur
 | **TC-42** | Unit / Entrypoint | System compiled as single binary. | Execute `go run cmd/cronos/main.go --role=worker`. | Process starts, logs "starting cronos" with role "worker", and runs until terminated. | FR-001, FR-002, FR-003, SC-002 |
 | **TC-43** | Unit / Entrypoint | System running in either API or Worker role. | Send `SIGINT` or `SIGTERM` to process. | Process logs shutdown signal and exits cleanly with code 0. | FR-005, FR-006, SC-003 |
 | **TC-44** | Unit / Entrypoint | System compiled as single binary. | Execute without flag or with invalid role (e.g., `--role=invalid`). | Process rejects input, prints error and valid options to stderr, and exits with non-zero code. | FR-004, SC-004 |
+| **TC-45** | Integration / DB Connection | `DATABASE_URL` environment variable is set to a reachable PostgreSQL instance. | Execute integration tests in `internal/db`. | Two distinct connection pools (Main and Heartbeat) are successfully initialized, correctly configured (MaxOpenConns), and verified via `PingContext`. | FR-001, FR-002, FR-003, FR-004, SC-001 |
+| **TC-46** | Integration / DB Shutdown | Two connection pools are initialized and open. | Execute `Close()` on the `Pools` struct. | Both pools are safely closed. Subsequent `PingContext` calls on either pool return errors. | FR-005, SC-003 |
 
 ## 3. Performance Baseline Script (k6)
 

@@ -212,7 +212,14 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/your-org/your-project
+        - cronos
+    gci:
+      sections:
+        - standard
+        - default
+        - localmodule
+    gofumpt:
+      module-path: cronos
   exclusions:
     generated: strict
 

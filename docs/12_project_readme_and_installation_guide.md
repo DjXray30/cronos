@@ -46,7 +46,7 @@ flowchart TD
 ## 2. Prerequisites
 
 To build, test, and run the system locally, ensure you have the following installed:
-*   **Go:** Version `1.24` or later
+*   **Go:** Version `1.25` or later
 *   **Docker & Docker Compose:** For running the local single-node cluster (PostgreSQL 17, Jaeger)
 *   **Git:** For source control and CI/CD operations
 

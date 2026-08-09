@@ -9,10 +9,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"cronos/internal/config"
+	"cronos/internal/db"
 )
 
 func main() {
-	if err := run(context.Background(), os.Args[1:]); err != nil {
+	if err := run(context.Background(), os.Args[1:], db.Open); err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		}
@@ -22,7 +25,7 @@ func main() {
 
 var errInvalidRole = errors.New("invalid or missing --role flag. Valid values: api, worker")
 
-func run(ctx context.Context, args []string) error {
+func run(ctx context.Context, args []string, initDB func(context.Context, *config.Config) (*db.Pools, error)) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -42,6 +45,19 @@ func run(ctx context.Context, args []string) error {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
+
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("config load: %w", err)
+	}
+
+	pools, err := initDB(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("db init: %w", err)
+	}
+	defer func() {
+		_ = pools.Close() // intentional discard
+	}()
 
 	switch *role {
 	case "api":
