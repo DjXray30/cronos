@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS task_edges;
+DROP TABLE IF EXISTS tasks;
+DROP TABLE IF EXISTS workflows;
