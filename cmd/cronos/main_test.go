@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net"
 	"testing"
 
 	"cronos/internal/config"
@@ -14,9 +15,26 @@ func mockInitDB(_ context.Context, _ *config.Config) (*db.Pools, error) {
 	return &db.Pools{}, nil
 }
 
+func freePort(t *testing.T) string {
+	t.Helper()
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to get free port: %v", err)
+	}
+	defer ln.Close()
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("failed to split host port: %v", err)
+	}
+	return portStr
+}
+
 func TestRunAPI(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://dummy:5432/db")
-	ctx, cancel := context.WithCancel(context.Background())
+	t.Setenv("API_HOST", "127.0.0.1")
+	t.Setenv("API_PORT", freePort(t))
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	err := run(ctx, []string{"--role=api"}, mockInitDB)
 	if err != nil {
@@ -26,7 +44,7 @@ func TestRunAPI(t *testing.T) {
 
 func TestRunWorker(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://dummy:5432/db")
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	err := run(ctx, []string{"--role=worker"}, mockInitDB)
 	if err != nil {
@@ -36,7 +54,9 @@ func TestRunWorker(t *testing.T) {
 
 func TestSignalHandling(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://dummy:5432/db")
-	ctx, cancel := context.WithCancel(context.Background())
+	t.Setenv("API_HOST", "127.0.0.1")
+	t.Setenv("API_PORT", freePort(t))
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	err := run(ctx, []string{"--role=api"}, mockInitDB)
@@ -60,5 +80,27 @@ func TestInvalidRole(t *testing.T) {
 	err = run(context.Background(), []string{"--unknown=flag"}, mockInitDB)
 	if !errors.Is(err, flag.ErrHelp) {
 		t.Errorf("expected flag.ErrHelp for unknown flag, got %v", err)
+	}
+}
+
+func TestRunAPI_BindFailure(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://dummy:5432/db")
+	t.Setenv("API_HOST", "127.0.0.1")
+	port := freePort(t)
+	t.Setenv("API_PORT", port)
+
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatalf("failed to hold port: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err = run(ctx, []string{"--role=api"}, mockInitDB)
+	if err == nil {
+		t.Error("expected error due to bind failure, got nil")
 	}
 }

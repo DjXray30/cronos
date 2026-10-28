@@ -6,10 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
+	"time"
 
+	"cronos/internal/api"
 	"cronos/internal/config"
 	"cronos/internal/db"
 )
@@ -61,7 +65,7 @@ func run(ctx context.Context, args []string, initDB func(context.Context, *confi
 
 	switch *role {
 	case "api":
-		return runAPI(ctx)
+		return runAPI(ctx, cfg, pools)
 	case "worker":
 		return runWorker(ctx)
 	default:
@@ -69,10 +73,18 @@ func run(ctx context.Context, args []string, initDB func(context.Context, *confi
 	}
 }
 
-//nolint:unparam // stub function will return errors in the future
-func runAPI(ctx context.Context) error {
+func runAPI(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
+	addr := net.JoinHostPort(cfg.APIHost, strconv.Itoa(cfg.APIPort))
+	shutdownTimeout := time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second
+
+	srv := api.NewServer(addr, shutdownTimeout)
+	srv.Handle(api.HealthRoute, api.NewHealthHandler(pools.Main, slog.Default()))
+
 	slog.Info("starting cronos", "role", "api")
-	<-ctx.Done()
+	if err := srv.Run(ctx); err != nil {
+		return fmt.Errorf("api server: %w", err)
+	}
+
 	slog.Info("received shutdown signal, exiting")
 	return nil
 }
