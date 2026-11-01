@@ -56,6 +56,10 @@ This document defines the Software Requirements Specification (SRS) for Cronos, 
 *   **FR-16:** (Deprecated/Removed)
 *   **FR-17:** (Deferred) Dynamic auto-scaling of Worker Daemons based on queue depth is out of scope for the MVP.
 
+### Submission Size Limits
+*   **FR-26:** The system shall synchronously reject any Workflow submission in which a Task's `payload`, serialized as JSON, exceeds 262,144 bytes (256 KiB).
+*   **FR-27:** The API Gateway shall not read more than 268,435,456 bytes (256 MiB) of any request body, and shall reject a request whose body exceeds that limit with HTTP 413.
+
 ## 4. Non-Functional Requirements
 
 ### Correctness/Consistency
@@ -118,6 +122,8 @@ Constraints are strictly drawn from `01_architecture_and_stack_decision_record.m
 | FR-23 | Functional | US-20 | Observability |
 | FR-24 | Functional | US-19 | State-transition and retry tracking |
 | FR-25 | Functional | US-06 | Ownership/lease lifecycle |
+| FR-26 | Functional | US-02 | Submission limits |
+| FR-27 | Functional | US-01 | Submission limits |
 | NFR-01 | Non-Functional | US-06 | Correctness/consistency |
 | NFR-02 | Non-Functional | US-08, US-10 | Availability |
 | NFR-03 | Non-Functional | US-01, US-14 | Performance and scalability |

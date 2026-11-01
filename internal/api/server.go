@@ -12,7 +12,7 @@ import (
 
 const readHeaderTimeout = 5 * time.Second
 
-// Server is the API Gateway HTTP server. 
+// Server is the API Gateway HTTP server.
 // Create with NewServer, register routes with Handle, then run exactly once with either Run or Serve.
 type Server struct {
 	addr            string
@@ -21,15 +21,16 @@ type Server struct {
 	shutdownTimeout time.Duration
 }
 
-// NewServer constructs a Server for addr 
-// whose graceful shutdown waits at most shutdownTimeout to drain in-flight requests.
-func NewServer(addr string, shutdownTimeout time.Duration) *Server {
+// NewServer constructs a Server on addr with the middleware chain installed.
+// Graceful shutdown waits at most shutdownTimeout to drain in-flight requests
+// and logger receives request entries.
+func NewServer(addr string, shutdownTimeout time.Duration, logger *slog.Logger) *Server {
 	mux := http.NewServeMux()
 	return &Server{
 		addr: addr,
 		mux:  mux,
 		httpServer: &http.Server{
-			Handler:           mux,
+			Handler:           wrapMiddleware(mux, logger),
 			ReadHeaderTimeout: readHeaderTimeout,
 		},
 		shutdownTimeout: shutdownTimeout,

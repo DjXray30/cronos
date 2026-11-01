@@ -77,7 +77,7 @@ func runAPI(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
 	addr := net.JoinHostPort(cfg.APIHost, strconv.Itoa(cfg.APIPort))
 	shutdownTimeout := time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second
 
-	srv := api.NewServer(addr, shutdownTimeout)
+	srv := api.NewServer(addr, shutdownTimeout, slog.Default())
 	srv.Handle(api.HealthRoute, api.NewHealthHandler(pools.Main, slog.Default()))
 
 	slog.Info("starting cronos", "role", "api")

@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"net/http"
 	"testing"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestServer_Routing(t *testing.T) {
-	srv := api.NewServer("127.0.0.1:0", time.Second)
+	srv := api.NewServer("127.0.0.1:0", time.Second, slog.New(slog.DiscardHandler))
 
 	called := false
 	srv.Handle("GET /test", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -85,7 +86,7 @@ func TestServer_Routing(t *testing.T) {
 }
 
 func TestServer_GracefulShutdown(t *testing.T) {
-	srv := api.NewServer("127.0.0.1:0", 500*time.Millisecond)
+	srv := api.NewServer("127.0.0.1:0", 500*time.Millisecond, slog.New(slog.DiscardHandler))
 
 	reqStarted := make(chan struct{})
 	reqFinish := make(chan struct{})
@@ -141,7 +142,7 @@ func TestServer_GracefulShutdown(t *testing.T) {
 }
 
 func TestServer_GraceOverrun(t *testing.T) {
-	srv := api.NewServer("127.0.0.1:0", 50*time.Millisecond)
+	srv := api.NewServer("127.0.0.1:0", 50*time.Millisecond, slog.New(slog.DiscardHandler))
 
 	reqStarted := make(chan struct{})
 
@@ -190,7 +191,7 @@ func TestServer_Run_BindFailure(t *testing.T) {
 	}
 	defer ln.Close()
 
-	srv := api.NewServer(ln.Addr().String(), time.Second)
+	srv := api.NewServer(ln.Addr().String(), time.Second, slog.New(slog.DiscardHandler))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 

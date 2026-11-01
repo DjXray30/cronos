@@ -37,7 +37,7 @@ func TestHealthIntegration_TC22(t *testing.T) {
 	}
 	defer pools.Close()
 
-	srv := api.NewServer("127.0.0.1:0", time.Second)
+	srv := api.NewServer("127.0.0.1:0", time.Second, slog.New(slog.DiscardHandler))
 	srv.Handle(api.HealthRoute, api.NewHealthHandler(pools.Main, slog.Default()))
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
