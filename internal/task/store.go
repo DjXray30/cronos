@@ -105,6 +105,54 @@ func (Store) Transition(ctx context.Context, h DatastoreHandle, taskID string, f
 	return nil
 }
 
+// promoteTasksWithoutPrerequisitesSQL moves every Pending ($2) Task of Workflow $1 that is no
+// edge's dependent to Eligible ($3), queues one task_eligible notification per moved Task and
+// returns their IDs, in one round trip for any number of Tasks. PostgreSQL delivers the
+// notifications only if the transaction commits. Selecting from notified makes PostgreSQL run
+// it; an unreferenced CTE would be skipped. States are parameters so state.go stays the one
+// source of their names.
+const promoteTasksWithoutPrerequisitesSQL = `WITH promoted AS (
+    UPDATE tasks t
+    SET state = $3, updated_at = NOW()
+    WHERE t.workflow_id = $1 AND t.state = $2
+      AND NOT EXISTS (SELECT 1 FROM task_edges e WHERE e.dependent_id = t.id)
+    RETURNING t.id
+), notified AS (
+    SELECT id, pg_notify('task_eligible', id::text) FROM promoted
+)
+SELECT id FROM notified`
+
+// PromoteTasksWithoutPrerequisites moves every Pending Task of workflowID that has no
+// prerequisites to Eligible, requests one task_eligible notification for each, and returns the
+// moved IDs in no particular order (empty, not nil, if none moved). Run it in the transaction
+// that inserted the Workflow, so the notifications are sent only if that transaction commits.
+// Errors are prefixed "task store: promote:" and keep ctx.Err() matchable.
+func (Store) PromoteTasksWithoutPrerequisites(ctx context.Context, h DatastoreHandle, workflowID string) ([]string, error) {
+	rows, err := h.QueryContext(ctx, promoteTasksWithoutPrerequisitesSQL, workflowID, string(StatePending), string(StateEligible))
+	if err != nil {
+		return nil, wrapDatastoreErrorAs(ctx, "promote", err)
+	}
+	// Closes the rows on an early return, such as a Scan error. After a full iteration database/sql
+	// has already closed them and reports any Close error through rows.Err below, so this Close
+	// has nothing to add.
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, wrapDatastoreErrorAs(ctx, "promote", fmt.Errorf("scan: %w", err))
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, wrapDatastoreErrorAs(ctx, "promote", fmt.Errorf("rows: %w", err))
+	}
+	return ids, nil
+}
+
 // errUnexpectedResult points to a Datastore failure (driver bug, faulty test fake, ...).
 var errUnexpectedResult = errors.New("transition statement did not return exactly one row")
 
@@ -144,13 +192,19 @@ func transitionOutcome(applied, taskExists bool) error {
 	return ErrStateConflict
 }
 
-// wrapDatastoreError adds the transition prefix to err.
-// If ctx is done, the result also matches ctx.Err() under errors.Is,
-// because database/sql may instead report an error such as sql.ErrTxDone.
-// The original err remains wrapped for inspection.
+// wrapDatastoreError is wrapDatastoreErrorAs with op "transition", keeping the signature and
+// messages Transition relies on.
 func wrapDatastoreError(ctx context.Context, err error) error {
+	return wrapDatastoreErrorAs(ctx, "transition", err)
+}
+
+// wrapDatastoreErrorAs wraps err, which must be non-nil, as "task store: <op>: ...". If ctx has
+// ended and err doesn't already match ctx.Err(), it wraps both, because database/sql may report
+// another error, such as sql.ErrTxDone, for a cancelled or expired context. Transition and
+// PromoteTasksWithoutPrerequisites share it.
+func wrapDatastoreErrorAs(ctx context.Context, op string, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-		return fmt.Errorf("task store: transition: %w: %w", ctxErr, err)
+		return fmt.Errorf("task store: %s: %w: %w", op, ctxErr, err)
 	}
-	return fmt.Errorf("task store: transition: %w", err)
+	return fmt.Errorf("task store: %s: %w", op, err)
 }

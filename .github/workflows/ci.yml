@@ -122,7 +122,7 @@ jobs:
           go run main.go --role=worker &
           sleep 5
           for i in {1..1000}; do
-            curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Content-Type: application/json" -H "Idempotency-Key: $(uuidgen)" -d '{"tasks":[{"id":"t1","name":"load-test","payload":{}}]}' http://localhost:8080/api/v1/workflows &
+            curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Content-Type: application/json" -H "Idempotency-Key: $(uuidgen)" -d '{"tasks":[{"id":"t1","payload":{}}]}' http://localhost:8080/api/v1/workflows &
             if [[ $(jobs -r -p | wc -l) -ge 100 ]]; then wait -n; fi
           done
           wait

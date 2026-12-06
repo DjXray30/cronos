@@ -420,12 +420,18 @@ func deref[T any](p *T) T {
 	return *p
 }
 
-// wrapDatastoreError wraps err, which must be non-nil, with the prefix "workflow store: <op>:".
-// If ctx has ended, it also wraps ctx.Err(), so errors.Is can detect cancellation or
-// an expired deadline even when database/sql reports a different error, such as sql.ErrTxDone.
+// wrapDatastoreError wraps err, which must be non-nil, as "workflow store: <op>: ...", keeping
+// ctx.Err() matchable (see wrapWithContextError).
 func wrapDatastoreError(ctx context.Context, op string, err error) error {
+	return wrapWithContextError(ctx, "workflow store: "+op, err)
+}
+
+// wrapWithContextError wraps err, which must be non-nil, with prefix. If ctx has ended and err
+// doesn't already match ctx.Err(), it wraps both, because database/sql may report another error,
+// such as sql.ErrTxDone, for a cancelled or expired context. Store and Service.create share it.
+func wrapWithContextError(ctx context.Context, prefix string, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-		return fmt.Errorf("workflow store: %s: %w: %w", op, ctxErr, err)
+		return fmt.Errorf("%s: %w: %w", prefix, ctxErr, err)
 	}
-	return fmt.Errorf("workflow store: %s: %w", op, err)
+	return fmt.Errorf("%s: %w", prefix, err)
 }

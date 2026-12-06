@@ -19,7 +19,7 @@ This document defines the Software Requirements Specification (SRS) for Cronos, 
 *   **FR-01:** The system shall synchronously reject JSON Workflow definitions containing circular dependencies, exceeding a Maximum DAG Depth of 50 levels, or exceeding a Maximum Node Count (e.g., 10,000) on submission.
 
 ### Eligibility Computation
-*   **FR-02:** The Worker shall evaluate Task dependencies and advance a Task from Pending to Eligible state only when all prerequisite Tasks reach the Succeeded state.
+*   **FR-02:** The Worker shall evaluate Task dependencies and advance a Task with prerequisites from Pending to Eligible state only when all prerequisite Tasks reach the Succeeded state. The API Gateway shall advance Tasks without prerequisites from Pending to Eligible state in the submission transaction, issuing one `task_eligible` notification per such Task.
 
 ### Ownership/Lease Lifecycle
 *   **FR-03:** The Datastore shall grant a time-bound, mutually exclusive Lease to exactly one Worker attempting to claim an Eligible Task, rejecting all concurrent claims.
@@ -34,7 +34,7 @@ This document defines the Software Requirements Specification (SRS) for Cronos, 
 *   **FR-18:** The system shall enforce workflow submission idempotency via an `Idempotency-Key` header and database unique constraint to prevent duplicate submissions.
 
 ### State-Transition and Retry Tracking
-*   **FR-09:** The system shall persist Workflows and their constituent Tasks in a Pending state durably upon initial API submission.
+*   **FR-09:** The system shall persist Workflows and their constituent Tasks durably upon initial API submission: the Workflow in Pending state, Tasks with prerequisites in Pending state, and Tasks without prerequisites in Eligible state, advanced from Pending in the submission transaction with one `task_eligible` notification per such Task.
 *   **FR-10:** The system shall expose a synchronous REST API endpoint to query and return the current state of a Workflow and all its Tasks.
 *   **FR-19:** The system shall implement retry delays and exponential backoff limits for failed Tasks before re-eligibility.
 *   **FR-20:** (Deprecated/Removed)

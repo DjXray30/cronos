@@ -92,6 +92,9 @@ COMMIT;
 **Correctness Argument:**
 By translating the DAG edges into a flat relational counter system, the state transitions are computed incrementally. The ACID transaction guarantees that the success of a prerequisite and the unlock of its dependents occur atomically. If the transaction crashes midway, the database rolls back, preventing dangling state inconsistencies.
 
+**Submission-Time Promotion:**
+The incremental recomputation above fires only when a prerequisite succeeds, so it can never reach a Task that has no prerequisites. Those Tasks are promoted at submission instead: in the same transaction that inserts the Workflow, its Tasks and its edges, the API Gateway runs one statement that moves every `Pending` Task of the new Workflow with no `task_edges` row as dependent to `Eligible`, and issues one `pg_notify('task_eligible', id::text)` per moved Task. The notifications are delivered only if the submission commits, so a Worker never sees a Task of a Workflow that is not yet durable. Tasks with prerequisites stay `Pending` until the recomputation above unlocks them.
+
 ## 3. Atomic Claim Operation (FR-03, FR-13)
 
 Workers pull tasks from the database using PostgreSQL's row-level locking primitives.
@@ -241,7 +244,7 @@ WHERE id IN (SELECT id FROM cascade_tasks) AND state != 'Failed';
 To demonstrate advanced PostgreSQL IPC and eliminate inefficient active polling, Workers acquire tasks reactively:
 
 **NOTIFY on Eligibility Transition:**
-Whenever a Task transitions to `Eligible` (via DAG evaluation or reaper reclaim), the transaction issues:
+Whenever a Task transitions to `Eligible` (via Workflow submission, DAG evaluation or reaper reclaim), the transaction issues:
 ```sql
 SELECT pg_notify('task_eligible', id::text);
 ```

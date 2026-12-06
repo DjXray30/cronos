@@ -9,7 +9,7 @@ The Cronos System Architecture relies on a decentralized, stateless processing m
 To ensure independent testability, replaceability, and extensibility, the system is partitioned into discrete logical components. While packaged and deployed as a single unified Go binary to eliminate orchestration complexity, these components are fully decoupled internally. In particular, the Datastore interaction layer is isolated behind interfaces, allowing the lock/lease mechanism to be mocked during testing or swapped in the future.
 
 *   **API Gateway (Logical Role: `api`):**
-    *   **Responsibilities:** Exposes synchronous REST API endpoints via `net/http` to receive JSON Workflow definitions (FR-09), perform acyclic dependency validation (FR-01) and enforce strict byte-size limits (e.g., 256KB) for payload fields, and serve Workflow/Task state queries (FR-10).
+    *   **Responsibilities:** Exposes synchronous REST API endpoints via `net/http` to receive JSON Workflow definitions (FR-09), perform acyclic dependency validation (FR-01) and enforce strict byte-size limits (e.g., 256KB) for payload fields, and serve Workflow/Task state queries (FR-10). In the submission transaction, it advances Tasks without prerequisites from `Pending` to `Eligible` and issues one `NOTIFY task_eligible` per such Task (FR-02, FR-09).
     *   **Extensibility:** Evaluates and ingests HTTP requests; delegates persistence to a `DatastoreRepository` interface.
 *   **Worker Daemon (Logical Role: `worker`):**
     *   **Responsibilities:** An independent, event-driven compute process that listens for `Eligible` Task notifications via PostgreSQL `LISTEN`/`NOTIFY` (FR-13). It acquires exclusive Leases (FR-03), periodically heartbeats the Datastore to extend Lease validity (FR-05), executes idempotent outgoing HTTP Webhooks bound to a heartbeat-derived `context.Context` with automatic cancellation (FR-07, NFR-10), securely commits the terminal state (`Succeeded` or `Failed`) and persists execution results (FR-22) using a lease revalidation token (FR-06). It traps `SIGTERM`/`SIGINT` for graceful shutdown (NFR-10). It also embeds an Active Reaper, BackoffScheduler, and DAG evaluation goroutines to revert expired `Claimed` Tasks to `Eligible` (FR-04), advance `Pending` tasks to `Eligible`, aggregate Workflow statuses (FR-24), and issue `NOTIFY` upon eligibility transitions. To ensure reliability under load, it segregates database connection pools, reserving a dedicated micro-pool strictly for heartbeats and commits, isolated from the task acquisition pool.
@@ -69,6 +69,7 @@ sequenceDiagram
     Client->>API: POST /api/v1/workflows (JSON)
     API->>API: Validate Acyclic Dependencies (FR-01)
     API->>DB: INSERT Tasks as Pending (FR-09)
+    API->>DB: UPDATE Tasks without prerequisites to Eligible; NOTIFY task_eligible (same transaction, FR-02)
     DB-->>API: Success
     API-->>Client: 201 Created (Workflow ID)
 
