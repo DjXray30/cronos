@@ -195,7 +195,9 @@ func validateConstraints(c *Config) error {
 		return errInvalidLogFormat
 	}
 
-	if c.HeartbeatIntervalSeconds >= c.LeaseTTLSeconds/2 {
+	// Compare without integer division: 3/2 would truncate to 1 and reject a 1s heartbeat
+	// with a 3s lease, which is strictly less than half the lease (docs/09 test profile).
+	if 2*c.HeartbeatIntervalSeconds >= c.LeaseTTLSeconds {
 		return errInvalidHeartbeatLeaseRelation
 	}
 

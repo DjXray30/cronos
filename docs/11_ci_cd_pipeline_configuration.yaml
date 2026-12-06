@@ -25,9 +25,10 @@ jobs:
           cache: true
           
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v3
+        # v8 of the action is required for the golangci-lint v2 configuration in .golangci.yml.
+        uses: golangci/golangci-lint-action@v8
         with:
-          version: latest
+          version: v2.12.2
           args: --timeout=5m
 
   unit-tests:
@@ -103,6 +104,12 @@ jobs:
 
       - name: Run Integration and Concurrency Tests
         run: go test -v -tags=integration,concurrency -race ./...
+
+      - name: Run Store Insertion Timing (SC-003, race detector off)
+        shell: bash
+        run: |
+          go test -v -tags=integration -count=1 -run '^TestInsert_SC003Timing$' ./internal/workflow/ | tee sc003.log
+          test "$(grep -c 'SC-003 median:' sc003.log)" -eq 4
 
       - name: Run Load/Scale Tests (NFR-03 Validation)
         run: |
@@ -204,6 +211,8 @@ jobs:
         with:
           args: ./...
 
+  # Not yet installed in .github/workflows/ci.yml: the repository has no Dockerfile or deploy
+  # target yet. The slice that adds them installs build-and-containerize and deploy.
   build-and-containerize:
     name: Build & Containerize
     runs-on: ubuntu-latest

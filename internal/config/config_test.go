@@ -202,3 +202,37 @@ func TestLoad_ValidationErrors(t *testing.T) {
 func contains(s, substr string) bool {
 	return strings.Contains(s, substr)
 }
+
+func TestLoad_HeartbeatLeaseBoundary(t *testing.T) {
+	tests := []struct {
+		name      string
+		lease     string
+		heartbeat string
+		wantErr   bool
+	}{
+		{name: "docs/09 test profile: 1 < 3/2", lease: "3", heartbeat: "1", wantErr: false},
+		{name: "odd lease: 15 < 31/2", lease: "31", heartbeat: "15", wantErr: false},
+		{name: "defaults: 10 < 30/2", lease: "30", heartbeat: "10", wantErr: false},
+		{name: "exactly half is rejected: 15 = 30/2", lease: "30", heartbeat: "15", wantErr: true},
+		{name: "above half: 2 > 3/2", lease: "3", heartbeat: "2", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			os.Clearenv()
+			t.Setenv("DATABASE_URL", "db")
+			t.Setenv("LEASE_TTL_SECONDS", tt.lease)
+			t.Setenv("HEARTBEAT_INTERVAL_SECONDS", tt.heartbeat)
+
+			_, err := Load()
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "HEARTBEAT_INTERVAL_SECONDS must be less than LEASE_TTL_SECONDS / 2") {
+					t.Fatalf("Load() = %v, want the heartbeat/lease relation error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want nil", err)
+			}
+		})
+	}
+}

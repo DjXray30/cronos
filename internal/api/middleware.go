@@ -58,7 +58,7 @@ func RequestIDFromContext(ctx context.Context) string {
 // newRequestID returns a fresh lowercase UUIDv4 (xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx).
 func newRequestID() string {
 	var b [16]byte
-	rand.Read(b[:])
+	_, _ = rand.Read(b[:]) // intentional discard: crypto/rand.Read never returns an error since Go 1.24 (module floor: go 1.25)
 	b[6] = b[6]&uuidVersionMask | uuidVersion4
 	b[8] = b[8]&uuidVariantMask | uuidVariantRFC
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])

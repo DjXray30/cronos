@@ -25,6 +25,8 @@ Desktop.ini
 
 # Logs
 *.log
+# Gate logs are spec evidence and are committed with their slice.
+!specs/*/evidence/**/*.log
 logs/
 log/
 

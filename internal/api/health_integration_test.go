@@ -40,7 +40,7 @@ func TestHealthIntegration_TC22(t *testing.T) {
 	srv := api.NewServer("127.0.0.1:0", time.Second, slog.New(slog.DiscardHandler))
 	srv.Handle(api.HealthRoute, api.NewHealthHandler(pools.Main, slog.Default()))
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to listen: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestHealthIntegration_TC22(t *testing.T) {
 
 	time.Sleep(10 * time.Millisecond)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ln.Addr().String()+"/api/v1/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ln.Addr().String()+"/api/v1/health", http.NoBody)
 	if err != nil {
 		t.Fatalf("failed to create request: %v", err)
 	}
