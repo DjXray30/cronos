@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -137,5 +138,221 @@ func TestCapQuotedIdentifiers_InvalidUTF8InsideLiteral(t *testing.T) {
 	}
 	if n := utf8.RuneCountInString(s); n != 65 {
 		t.Errorf("code points = %d, want 64 + the mark", n)
+	}
+}
+
+// --- S-11: Workflow-status response mapping ---
+
+func TestNewWorkflowStatusResponse_MapsFieldsInOrder(t *testing.T) {
+	wf := sampleWorkflow()
+	got := newWorkflowStatusResponse(wf)
+
+	if got.ID != wf.ID || got.IdempotencyKey != wf.IdempotencyKey || got.Status != string(wf.Status) ||
+		!got.CreatedAt.Equal(wf.CreatedAt) || !got.UpdatedAt.Equal(wf.UpdatedAt) {
+		t.Errorf("workflow fields = %+v, want those of %+v", got, wf)
+	}
+	if len(got.Tasks) != len(wf.Tasks) {
+		t.Fatalf("tasks = %d, want %d", len(got.Tasks), len(wf.Tasks))
+	}
+	for i, src := range wf.Tasks {
+		tk := got.Tasks[i]
+		if tk.ID != src.ID || tk.Name != src.Name || tk.State != string(src.State) || tk.AttemptCount != src.AttemptCount ||
+			!tk.CreatedAt.Equal(src.CreatedAt) || !tk.UpdatedAt.Equal(src.UpdatedAt) {
+			t.Errorf("task %d = %+v, want the fields of %+v", i, tk, src)
+		}
+	}
+}
+
+func TestNewWorkflowStatusResponse_EncodesUTC(t *testing.T) {
+	body, err := json.Marshal(newWorkflowStatusResponse(sampleWorkflow())) // timestamps in UTC+5
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		CreatedAt string `json:"created_at"`
+		UpdatedAt string `json:"updated_at"`
+		Tasks     []struct {
+			CreatedAt string `json:"created_at"`
+			UpdatedAt string `json:"updated_at"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	stamps := make([]string, 0, 2+2*len(decoded.Tasks))
+	stamps = append(stamps, decoded.CreatedAt, decoded.UpdatedAt)
+	for _, tk := range decoded.Tasks {
+		stamps = append(stamps, tk.CreatedAt, tk.UpdatedAt)
+	}
+	for _, s := range stamps {
+		if _, err := time.Parse(time.RFC3339Nano, s); err != nil || !strings.HasSuffix(s, "Z") {
+			t.Errorf("timestamp %q, want RFC 3339 in UTC (ending in Z)", s)
+		}
+	}
+}
+
+func TestNewWorkflowStatusResponse_NoTasksEncodesEmptyArray(t *testing.T) {
+	wf := sampleWorkflow()
+	wf.Tasks = nil
+	body, err := json.Marshal(newWorkflowStatusResponse(wf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"tasks":[]`) {
+		t.Errorf("body %s, want \"tasks\":[]", body)
+	}
+}
+
+func TestNewWorkflowStatusResponse_NamesVerbatim(t *testing.T) {
+	names := []string{"tab\tnew\nline\x01", "naïve 日本語 🚀", strings.Repeat("語", 255)}
+	wf := sampleWorkflow()
+	wf.Tasks = nil
+	for i, n := range names {
+		wf.Tasks = append(wf.Tasks, task.Task{ID: strconv.Itoa(i), Name: n, State: task.StatePending})
+	}
+	body, err := json.Marshal(newWorkflowStatusResponse(wf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got WorkflowStatusResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range names {
+		if got.Tasks[i].Name != n {
+			t.Errorf("task %d name = %q, want %q", i, got.Tasks[i].Name, n)
+		}
+	}
+	if n := utf8.RuneCountInString(got.Tasks[2].Name); n != 255 {
+		t.Errorf("255-code-point name came back with %d code points", n)
+	}
+}
+
+func TestNewWorkflowStatusResponse_StatusAndStatesAsStored(t *testing.T) {
+	for _, status := range []workflow.Status{workflow.StatusSucceeded, "Weird"} {
+		t.Run(string(status), func(t *testing.T) {
+			wf := sampleWorkflow()
+			wf.Status = status
+			wf.Tasks[0].State = task.StateFailed
+			wf.Tasks[1].State = task.StatePending
+			got := newWorkflowStatusResponse(wf)
+			if got.Status != string(status) || got.Tasks[0].State != "Failed" || got.Tasks[1].State != "Pending" {
+				t.Errorf("status %q, states %q %q; want %q, Failed, Pending", got.Status, got.Tasks[0].State, got.Tasks[1].State, status)
+			}
+		})
+	}
+}
+
+// --- S-11 US2: result_payload only on Succeeded Tasks ---
+
+// encodedStatusTask encodes newWorkflowStatusResponse for a single Task with state and result,
+// and returns that Task's members.
+func encodedStatusTask(t *testing.T, state task.State, result json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	wf := sampleWorkflow()
+	wf.Tasks = wf.Tasks[:1]
+	wf.Tasks[0].State = state
+	wf.Tasks[0].ResultPayload = result
+	body, err := json.Marshal(newWorkflowStatusResponse(wf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top struct {
+		Tasks []map[string]json.RawMessage `json:"tasks"`
+	}
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatalf("decode %s: %v", body, err)
+	}
+	return top.Tasks[0]
+}
+
+func TestNewWorkflowStatusResponse_ResultRule(t *testing.T) {
+	states := []task.State{task.StatePending, task.StateEligible, task.StateClaimed, task.StateSucceeded, task.StateFailed, "Unknown"}
+	results := map[string]json.RawMessage{"value": json.RawMessage(`{"rows":3}`), "json null": json.RawMessage("null"), "sql NULL": nil}
+	for _, state := range states {
+		for kind, result := range results {
+			t.Run(string(state)+"/"+kind, func(t *testing.T) {
+				got, present := encodedStatusTask(t, state, result)["result_payload"]
+				switch {
+				case state != task.StateSucceeded || result == nil:
+					if present {
+						t.Errorf("result_payload = %s, want no member", got)
+					}
+				case kind == "json null":
+					if !present || string(got) != "null" {
+						t.Errorf("result_payload present %v = %s, want null", present, got)
+					}
+				default:
+					if !present {
+						t.Fatalf("result_payload absent, want %s", result)
+					}
+					var a, b any
+					if err := json.Unmarshal(got, &a); err != nil {
+						t.Fatalf("decode result_payload %s: %v", got, err)
+					}
+					if err := json.Unmarshal(result, &b); err != nil {
+						t.Fatalf("decode stored result %s: %v", result, err)
+					}
+					if !reflect.DeepEqual(a, b) {
+						t.Errorf("result_payload = %s, want %s", got, result)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNewWorkflowStatusResponse_ResultJSONTypes(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want any
+	}{
+		{raw: `"text"`, want: "text"},
+		{raw: `42`, want: float64(42)},
+		{raw: `[1,[2]]`, want: []any{float64(1), []any{float64(2)}}},
+		{raw: `true`, want: true},
+		{raw: `false`, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.raw, func(t *testing.T) {
+			got := encodedStatusTask(t, task.StateSucceeded, json.RawMessage(tt.raw))["result_payload"]
+			var v any
+			if err := json.Unmarshal(got, &v); err != nil {
+				t.Fatalf("decode %s: %v", got, err)
+			}
+			if !reflect.DeepEqual(v, tt.want) {
+				t.Errorf("result_payload = %#v, want %#v", v, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewWorkflowStatusResponse_LargeResultWhole(t *testing.T) {
+	big := strings.Repeat("r", 1<<20)
+	raw, err := json.Marshal(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := encodedStatusTask(t, task.StateSucceeded, raw)["result_payload"]
+	var s string
+	if err := json.Unmarshal(got, &s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s) != len(big) {
+		t.Errorf("result length = %d, want %d", len(s), len(big))
+	}
+}
+
+// TestNewWorkflowResponse_NeverCarriesResult is the FR-012 guard: the S-10 submission body has no
+// result_payload, even for a Succeeded Task with a stored result.
+func TestNewWorkflowResponse_NeverCarriesResult(t *testing.T) {
+	wf := sampleWorkflow()
+	wf.Tasks[0].State = task.StateSucceeded
+	body, err := json.Marshal(newWorkflowResponse(wf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), `"result_payload"`) {
+		t.Errorf("submission body %s has result_payload", body)
 	}
 }

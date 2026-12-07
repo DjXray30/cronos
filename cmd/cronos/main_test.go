@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"net"
+	"net/http"
+	"syscall"
 	"testing"
+	"time"
 
 	"cronos/internal/config"
 	"cronos/internal/db"
@@ -102,5 +106,68 @@ func TestRunAPI_BindFailure(t *testing.T) {
 	err = run(ctx, []string{"--role=api"}, mockInitDB)
 	if err == nil {
 		t.Error("expected error due to bind failure, got nil")
+	}
+}
+
+// TestRunAPI_ServesWorkflowStatusRoute checks that runAPI registers GetWorkflowRoute: a malformed
+// identifier gets the handler's 400 envelope, where a missing route would get the router's
+// plain-text 404. The identifier is rejected before any read, so mockInitDB's nil pool is unused.
+func TestRunAPI_ServesWorkflowStatusRoute(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://dummy:5432/db")
+	t.Setenv("API_HOST", "127.0.0.1")
+	port := freePort(t)
+	t.Setenv("API_PORT", port)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"--role=api"}, mockInitDB)
+	}()
+
+	url := "http://127.0.0.1:" + port + "/api/v1/workflows/not-a-uuid"
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	var resp *http.Response
+	for resp == nil {
+		select {
+		case err := <-done:
+			t.Fatalf("run returned before serving: %v", err)
+		case <-ctx.Done():
+			t.Fatal("API server did not become ready")
+		case <-tick.C:
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err = http.DefaultClient.Do(req)
+			if err != nil {
+				if errors.Is(err, syscall.ECONNREFUSED) {
+					continue
+				}
+				t.Fatalf("GET: %v", err)
+			}
+		}
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close response body: %v", closeErr)
+		}
+	}()
+	var env struct {
+		ErrorCode string `json:"error_code"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Content-Type") != "application/json" || env.ErrorCode != "bad-request" {
+		t.Errorf("got %d %q error_code %q, want 400 application/json bad-request",
+			resp.StatusCode, resp.Header.Get("Content-Type"), env.ErrorCode)
+	}
+
+	http.DefaultClient.CloseIdleConnections()
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("run() = %v, want nil after cancel", err)
 	}
 }

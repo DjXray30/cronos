@@ -81,8 +81,8 @@ func NewWorkflowHandler(s WorkflowSubmitter, logger *slog.Logger) http.Handler {
 // readSubmission reads the body to its end or the cap before reporting anything, so an over-cap
 // body always gets 413, even when the header or JSON is bad. The header is parsed first only to
 // decide whether to buffer: with an invalid header the body is drained unbuffered. Failures are
-// reported in FR-005a order: body too large (413), unreadable body, header, body content (400).
-// On success the status is unused and the returned NewWorkflow carries the lowercased key.
+// reported in the order: body too large (413), unreadable body, header, body content (400). On
+// success the status is unused and the returned NewWorkflow carries the lowercased key.
 func readSubmission(r *http.Request) (workflow.NewWorkflow, int, error) {
 	key, keyErr := parseIdempotencyKey(r.Header.Values("Idempotency-Key"))
 
@@ -135,4 +135,89 @@ func writeSubmitError(ctx context.Context, w http.ResponseWriter, err error, log
 		code = codeInvalidGraph
 	}
 	writeError(ctx, w, http.StatusBadRequest, code, capQuotedIdentifiers(verr.Reason), logger)
+}
+
+// GetWorkflowRoute is the ServeMux pattern for reading one Workflow. A GET pattern also matches
+// HEAD (net/http drops the body), and ServeMux answers other methods with 405 and an Allow header.
+// {id} matches exactly one non-empty segment, so /api/v1/workflows/ and deeper paths stay 404.
+const GetWorkflowRoute = "GET /api/v1/workflows/{id}"
+
+// WorkflowReader is the one store method the status handler needs, so tests can supply a fake;
+// workflow.Store satisfies it. GetByID must return an error matching workflow.ErrNotFound when no
+// Workflow has id, and one matching ctx.Err() when the read stops because ctx ended: the handler
+// relies on both to tell a 404 and an abandoned read apart from a 500.
+type WorkflowReader interface {
+	GetByID(ctx context.Context, h workflow.DatastoreHandle, id string) (workflow.Workflow, error)
+}
+
+// Messages of the status route's error responses. They are constants so no response echoes the
+// requested id or internal detail. msgWorkflowNotFound repeats the store's wording, but never
+// send err.Error() instead: the store's error quotes the id.
+const (
+	msgWorkflowIDNotCanonical = "workflow id must be a UUID in the 36-character hyphenated form"
+	msgWorkflowNotFound       = "workflow not found"
+	msgQueryFailed            = "the workflow could not be read; retry the request"
+)
+
+// NewGetWorkflowHandler returns the GetWorkflowRoute handler. It checks {id} with the same UUID
+// rule as Idempotency-Key, so a malformed id gets 400 without reaching the Datastore, then reads
+// the Workflow once through reader on h, passing the request context. It answers 200 with the
+// Workflow, 404 if no Workflow has the id, or 500 if the read fails (cause logged once with the
+// request ID). A read abandoned because the request ended gets no response and one warning entry.
+// HEAD runs the same code; net/http discards the body.
+//
+//	@Summary		Get a Workflow
+//	@Description	Returns the Workflow Status and every Task's State as stored, read in one snapshot.
+//	@Description	Tasks are in stored order (creation time, then name). Only Succeeded Tasks with a stored result carry result_payload, which may be any JSON value.
+//	@Tags			workflows
+//	@Produce		json
+//	@Param			id	path		string						true	"Workflow ID (not the Idempotency-Key): UUID in the 36-character hyphenated form, any case"
+//	@Success		200	{object}	api.WorkflowStatusResponse	"Workflow found"
+//	@Failure		400	{object}	api.ErrorResponse			"Identifier is not a UUID in the 36-character hyphenated form"
+//	@Failure		404	{object}	api.ErrorResponse			"No Workflow has this identifier"
+//	@Failure		500	{object}	api.ErrorResponse			"The Datastore failed; retry the request"
+//	@Router			/api/v1/workflows/{id} [get]
+func NewGetWorkflowHandler(reader WorkflowReader, h workflow.DatastoreHandle, logger *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		id, ok := parseCanonicalUUID(r.PathValue("id"))
+		if !ok {
+			writeError(ctx, w, http.StatusBadRequest, codeBadRequest, msgWorkflowIDNotCanonical, logger)
+			return
+		}
+		wf, err := reader.GetByID(ctx, h, id)
+		if err != nil {
+			writeQueryError(ctx, w, err, logger)
+			return
+		}
+		writeJSON(ctx, w, http.StatusOK, newWorkflowStatusResponse(wf), logger)
+	})
+}
+
+// writeQueryError answers a failed GetByID. The checks run in a fixed order: workflow.ErrNotFound
+// is a 404 with no log entry; a read abandoned because this request's context ended gets one
+// warning entry and no response; anything else may carry internal detail, so it is logged once at
+// error level with the request ID and answered with the fixed 500.
+func writeQueryError(ctx context.Context, w http.ResponseWriter, err error, logger *slog.Logger) {
+	// Keep this check first: a read that completed with "not found" is still answered 404 when the
+	// request has since ended, so if an error ever matches both ErrNotFound and ctx.Err(), the 404
+	// must win.
+	if errors.Is(err, workflow.ErrNotFound) {
+		writeError(ctx, w, http.StatusNotFound, codeNotFound, msgWorkflowNotFound, logger)
+		return
+	}
+	// The read stopped because this request's context ended (Client disconnect or forced server
+	// close). That is not a Datastore failure, so log a warning and write nothing: the Client is
+	// likely gone, and a failed write would add an error-level entry from writeJSON. Requiring
+	// ctx.Err() != nil ignores context errors that don't come from this request. The store wraps
+	// ctx.Err() whenever the context has ended, so errors.Is finds it even when the driver reports
+	// a different error.
+	// This assumes the server sets no per-request deadline, so ctx ends only by cancellation. If
+	// one is added, match only context.Canceled here, or a Client still waiting gets an empty 200.
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		logger.WarnContext(ctx, "workflow query abandoned", "request_id", RequestIDFromContext(ctx), "error", err)
+		return
+	}
+	logger.ErrorContext(ctx, "workflow query failed", "request_id", RequestIDFromContext(ctx), "error", err)
+	writeError(ctx, w, http.StatusInternalServerError, codeInternalError, msgQueryFailed, logger)
 }

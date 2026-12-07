@@ -312,3 +312,39 @@ func TestDecodeSubmission_PayloadErrorNamesTaskIndex(t *testing.T) {
 		t.Errorf("message %q echoes payload content", err)
 	}
 }
+
+// TestParseCanonicalUUID pins the single UUID rule shared by the Idempotency-Key header and the
+// Workflow identifier path segment (S-11 FR-004).
+func TestParseCanonicalUUID(t *testing.T) {
+	upper := strings.ToUpper(validKey)
+	mixed := "123E4567-e89b-42D3-a456-426614174000"
+	tests := []struct {
+		name   string
+		in     string
+		want   string
+		wantOK bool
+	}{
+		{name: "lowercase", in: validKey, want: validKey, wantOK: true},
+		{name: "uppercase", in: upper, want: validKey, wantOK: true},
+		{name: "mixed case", in: mixed, want: validKey, wantOK: true},
+		{name: "empty", in: ""},
+		{name: "abc", in: "abc"},
+		{name: "no hyphens", in: strings.ReplaceAll(validKey, "-", "")},
+		{name: "braced", in: "{" + validKey + "}"},
+		{name: "urn prefix", in: "urn:uuid:" + validKey},
+		{name: "37 characters", in: validKey + "0"},
+		{name: "35 characters", in: validKey[:35]},
+		{name: "hyphen at wrong offset", in: "123e456-7e89b-42d3-a456-426614174000"},
+		{name: "non-hex letter", in: "g23e4567-e89b-42d3-a456-426614174000"},
+		{name: "decoded %2F", in: "a/b"},
+		{name: "decoded %20", in: "123e4567-e89b-42d3-a456 426614174000"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := parseCanonicalUUID(tt.in)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("parseCanonicalUUID(%q) = (%q, %v), want (%q, %v)", tt.in, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}

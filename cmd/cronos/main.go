@@ -81,6 +81,7 @@ func runAPI(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
 	srv := api.NewServer(addr, shutdownTimeout, slog.Default())
 	srv.Handle(api.HealthRoute, api.NewHealthHandler(pools.Main, slog.Default()))
 	srv.Handle(api.SubmitWorkflowRoute, api.NewWorkflowHandler(workflow.NewService(pools.Main), slog.Default()))
+	srv.Handle(api.GetWorkflowRoute, api.NewGetWorkflowHandler(workflow.Store{}, pools.Main, slog.Default()))
 
 	slog.Info("starting cronos", "role", "api")
 	if err := srv.Run(ctx); err != nil {

@@ -10,22 +10,27 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"cronos/internal/task"
 	"cronos/internal/workflow"
 )
 
-// error_code values of the docs/06 error envelope used by this route. They are part of the API
-// contract: Clients branch on them, not on messages. A 413 also uses bad-request.
+// error_code values of the docs/06 error envelope on the Workflow routes. They are part of the API
+// contract: Clients branch on them, not on messages, so don't rename them. A 413 also uses
+// bad-request.
 const (
 	codeBadRequest    = "bad-request"
 	codeInvalidGraph  = "invalid-graph"
 	codeCycleDetected = "cycle-detected"
 	codeInternalError = "internal-error"
+	// codeNotFound answers a well-formed id that names no Workflow, including a value that is some
+	// Workflow's idempotency key. A malformed id gets bad-request instead.
+	codeNotFound = "not-found"
 )
 
 // maxQuotedIdentifierRunes is how many code points of each quoted identifier or field name an
-// error message keeps (FR-014). Task IDs and member names can be as large as the body allows,
-// and messages quote them, including the one rejecting an over-long ID. Counting code points
-// means a cut never splits a character.
+// error message keeps. Task IDs and member names can be as large as the body allows, and
+// messages quote them, including the one rejecting an over-long ID. Counting code points means
+// a cut never splits a character.
 const maxQuotedIdentifierRunes = 64
 
 // truncationMark (a single code point) is appended inside the quotes of a cut identifier, so
@@ -55,6 +60,31 @@ type TaskResponse struct {
 	AttemptCount int       `json:"attempt_count"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// WorkflowStatusResponse is the 200 body of GET /api/v1/workflows/{id}: the Workflow and all its
+// Tasks from one read, in stored order, with Status and States as stored. Its members match
+// WorkflowResponse so one Client model parses both. The scalar fields are declared rather than
+// embedded from WorkflowResponse, whose Tasks field this one would otherwise shadow.
+type WorkflowStatusResponse struct {
+	ID             string                       `json:"id"`
+	IdempotencyKey string                       `json:"idempotency_key"`
+	Status         string                       `json:"status"`
+	CreatedAt      time.Time                    `json:"created_at"`
+	UpdatedAt      time.Time                    `json:"updated_at"`
+	Tasks          []WorkflowStatusTaskResponse `json:"tasks"`
+}
+
+// WorkflowStatusTaskResponse is one Task of a WorkflowStatusResponse: the embedded TaskResponse
+// members, flattened by encoding/json, plus result_payload. It is a separate type so the shared
+// members can't drift and the submission response never gains a result.
+type WorkflowStatusTaskResponse struct {
+	TaskResponse
+	// ResultPayload is the stored result of a Succeeded Task, written as raw JSON of any kind
+	// (object, array, string, number, boolean or null), not as a quoted string. omitempty drops only
+	// nil, so a Task with no stored result has no member, while a stored JSON null appears as null.
+	// swaggertype:"object" is read only by swag; OpenAPI 2.0 has no "any JSON value" type.
+	ResultPayload json.RawMessage `json:"result_payload,omitempty" swaggertype:"object"`
 }
 
 // ErrorResponse is the docs/06 error envelope. Details must be a non-nil empty map: the contract
@@ -91,13 +121,40 @@ func newWorkflowResponse(wf workflow.Workflow) WorkflowResponse {
 	}
 }
 
+// newWorkflowStatusResponse maps wf for GET /api/v1/workflows/{id}. It starts from
+// newWorkflowResponse, so shared fields are copied and converted exactly as for submission (UTC
+// timestamps, stored order, [] for no Tasks) and internal fields such as Lease data and payloads
+// can't leak. It then reads only each Task's State and ResultPayload, attaching the result to
+// Succeeded Tasks; base.Tasks[i] is wf.Tasks[i] because the base mapping keeps order.
+func newWorkflowStatusResponse(wf workflow.Workflow) WorkflowStatusResponse {
+	base := newWorkflowResponse(wf)
+	tasks := make([]WorkflowStatusTaskResponse, 0, len(base.Tasks))
+	for i := range base.Tasks {
+		tr := WorkflowStatusTaskResponse{TaskResponse: base.Tasks[i]}
+		if wf.Tasks[i].State == task.StateSucceeded {
+			// Copy the stored bytes unchanged: nil (SQL NULL) is dropped by omitempty, and "null" (JSON null)
+			// is kept and encodes as null.
+			tr.ResultPayload = wf.Tasks[i].ResultPayload
+		}
+		tasks = append(tasks, tr)
+	}
+	return WorkflowStatusResponse{
+		ID:             base.ID,
+		IdempotencyKey: base.IdempotencyKey,
+		Status:         base.Status,
+		CreatedAt:      base.CreatedAt,
+		UpdatedAt:      base.UpdatedAt,
+		Tasks:          tasks,
+	}
+}
+
 // writeJSON sends v as JSON with status. Set other headers, such as Location, before calling.
 // An encode error is only logged, since the status line has already been sent.
 func writeJSON(ctx context.Context, w http.ResponseWriter, status int, v any, logger *slog.Logger) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		logger.ErrorContext(ctx, "workflow submission: failed to encode response", "status", status, "error", err)
+		logger.ErrorContext(ctx, "workflow response: failed to encode", "status", status, "error", err)
 	}
 }
 

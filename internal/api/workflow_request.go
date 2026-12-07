@@ -20,18 +20,19 @@ type SubmitWorkflowRequest struct {
 	Tasks []TaskRequest `json:"tasks"`
 }
 
-// TaskRequest documents one Task of a SubmitWorkflowRequest for the API contract.
-// ID is the Client's name for the Task: required, non-empty and unique within the submission.
-// Responses return it as name, beside a generated id. Payload is optional and may be any JSON
-// value: absent stores {}, null stores null. Prerequisites, null or omitted for none, lists the
-// IDs of Tasks in the same submission that must succeed first.
+// TaskRequest documents one Task of a SubmitWorkflowRequest for the API contract; decodeSubmission
+// does the real decoding. ID is the Client's name for the Task: required, non-empty and unique
+// within the submission, and returned as name beside a generated id. Payload is optional and may
+// be any JSON value, not only an object: absent stores {}, null stores null. Its swaggertype key
+// is read only by swag, which can't describe json.RawMessage otherwise. Prerequisites, null or
+// omitted for none, lists the IDs of Tasks in the same submission that must succeed first.
 type TaskRequest struct {
 	ID            string          `json:"id"`
-	Payload       json.RawMessage `json:"payload,omitempty"`
+	Payload       json.RawMessage `json:"payload,omitempty"       swaggertype:"object"`
 	Prerequisites []string        `json:"prerequisites,omitempty"`
 }
 
-// Limits of the request body (FR-006).
+// Limits of the request body.
 const (
 	// maxBodyNestingDepth is the deepest object/array nesting a body may have, counting the
 	// top-level object as level 1. Deeper bodies are rejected as malformed. Only payloads can nest
@@ -50,8 +51,8 @@ const (
 // 4 hyphens.
 const uuidTextLength = 36
 
-// uuidHyphenOffsets are the byte offsets of the hyphens in that form; every other byte must be a
-// hex digit. Keep them ascending: parseIdempotencyKey walks them with a single index.
+// uuidHyphenOffsets are the byte offsets of the hyphens in the 8-4-4-4-12 form; every other byte
+// must be a hex digit. Keep them ascending: parseCanonicalUUID walks them with a single index.
 var uuidHyphenOffsets = [...]int{8, 13, 18, 23}
 
 const (
@@ -148,24 +149,36 @@ func parseIdempotencyKey(vals []string) (string, *requestError) {
 	default:
 		return "", errKeyRepeated
 	}
-	key := vals[0]
-	if len(key) != uuidTextLength {
+	key, ok := parseCanonicalUUID(vals[0])
+	if !ok {
 		return "", errKeyNotCanonical
 	}
+	return key, nil
+}
+
+// parseCanonicalUUID reports whether s is a UUID in the 36-character 8-4-4-4-12 hex form, in any
+// case and of any version, and returns it lowercased. It is the one rule for both the
+// Idempotency-Key header and the {id} path segment, so every Location a submission returns is a
+// valid address. It refuses looser spellings PostgreSQL would accept (braces, no hyphens, a
+// urn:uuid: prefix), and catches malformed values before the Datastore reports them as failures.
+func parseCanonicalUUID(s string) (string, bool) {
+	if len(s) != uuidTextLength {
+		return "", false
+	}
 	next := 0
-	for i := range len(key) {
+	for i := range len(s) {
 		if next < len(uuidHyphenOffsets) && i == uuidHyphenOffsets[next] {
-			if key[i] != '-' {
-				return "", errKeyNotCanonical
+			if s[i] != '-' {
+				return "", false
 			}
 			next++
 			continue
 		}
-		if _, ok := hexValue(key[i]); !ok {
-			return "", errKeyNotCanonical
+		if _, ok := hexValue(s[i]); !ok {
+			return "", false
 		}
 	}
-	return strings.ToLower(key), nil
+	return strings.ToLower(s), true
 }
 
 // decodeSubmission strictly decodes body into a NewWorkflow; the caller sets IdempotencyKey.
