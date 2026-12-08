@@ -16,6 +16,7 @@ import (
 	"cronos/internal/api"
 	"cronos/internal/config"
 	"cronos/internal/db"
+	"cronos/internal/worker"
 	"cronos/internal/workflow"
 )
 
@@ -68,7 +69,7 @@ func run(ctx context.Context, args []string, initDB func(context.Context, *confi
 	case "api":
 		return runAPI(ctx, cfg, pools)
 	case "worker":
-		return runWorker(ctx)
+		return runWorker(ctx, cfg, pools)
 	default:
 		return errInvalidRole
 	}
@@ -92,10 +93,22 @@ func runAPI(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
 	return nil
 }
 
-//nolint:unparam // stub function will return errors in the future
-func runWorker(ctx context.Context) error {
+// runWorker initialises a Worker Daemon with the loaded config and pools and runs it until ctx is
+// cancelled. "starting cronos" is logged only after Init succeeds, and the shutdown line only when
+// Run returns nil. An Init failure or an expired drain bound is returned wrapped, so the process
+// exits non-zero. Do not wrap Run in a timeout: the daemon already applies SHUTDOWN_TIMEOUT_SECONDS.
+// The pools stay open until run's deferred Close.
+func runWorker(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
+	daemon := worker.New()
+	if err := daemon.Init(cfg, pools, slog.Default()); err != nil {
+		return fmt.Errorf("worker init: %w", err)
+	}
+
 	slog.Info("starting cronos", "role", "worker")
-	<-ctx.Done()
+	if err := daemon.Run(ctx); err != nil {
+		return fmt.Errorf("worker daemon: %w", err)
+	}
+
 	slog.Info("received shutdown signal, exiting")
 	return nil
 }
