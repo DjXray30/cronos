@@ -1,8 +1,9 @@
-// Package worker implements the Worker Daemon: the Worker lifecycle (Init, Run, Shutdown) and a
-// main loop that waits on a wake source, a fallback sweep ticker and a stop signal, running one
-// handler at a time. Stop always wins over pending events, and shutdown waits at most
-// SHUTDOWN_TIMEOUT_SECONDS for the running handler. In this slice the wake source is unwired and
-// the handlers are placeholders, so the package does no Datastore I/O.
+// Package worker implements the Worker Daemon: a single-use lifecycle (Init, Run, Shutdown) and a
+// loop that runs one handler at a time for wake events and fallback sweep ticks. The stop signal
+// always wins over pending events, and the running handler then gets at most
+// SHUTDOWN_TIMEOUT_SECONDS. In production, wakes come from the LISTEN task_eligible listener, which
+// runs only during Run. Handlers are still placeholders, so the listener's own connection is the
+// package's only Datastore I/O; the pools are held but unused.
 package worker
 
 import (
@@ -10,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,27 +113,43 @@ type Daemon struct {
 	sweepInterval   time.Duration
 	shutdownTimeout time.Duration
 
-	// wake will carry wake-ups from the future LISTEN task_eligible listener. It is nil in
-	// production, and a nil channel is never ready, so its select case never fires. Tests assign
-	// their own channel before Init.
+	// wake is the loop's wake source. In production it is the listener's channel: capacity 1, so wakes
+	// arriving during a handler collapse into one, and never closed. A test that replaces it before Run
+	// gets no listener.
 	wake           <-chan struct{}
 	newSweepTicker func(time.Duration) timerSource
 	newDrainTimer  func(time.Duration) timerSource
 	onWake         eventHandler
 	onSweep        eventHandler
 
+	// listener feeds wake from task_eligible notifications. New sets it; Run starts it only while wake
+	// is still its channel. Tests replace its seams, not the listener; it is nil only if a test sets it.
+	listener *listener
+
 	liveGoroutines atomic.Int32
 }
 
-// New returns an Uninitialized Daemon with production placeholders: no wake source, a real sweep
-// ticker and drain timer, and handlers that only log at debug level. Dependencies are supplied and
-// validated by Init.
+// New returns an Uninitialized Daemon with production wiring: a wake channel shared with the
+// listener, a real sweep ticker and drain timer, pgx connections, math/rand jitter, and placeholder
+// handlers that log at debug level. It does no I/O; Init supplies the dependencies and nothing
+// connects until Run.
 func New() *Daemon {
+	wakeSignals := make(chan struct{}, 1)
 	d := &Daemon{
 		stopRequested:  make(chan struct{}),
 		done:           make(chan struct{}),
+		wake:           wakeSignals,
 		newSweepTicker: newStdTicker,
 		newDrainTimer:  newStdTimer,
+		listener: &listener{
+			wake:          wakeSignals,
+			connect:       connectPgxListener,
+			newRetryTimer: newStdTimer,
+			// The #nosec below is a precaution: G404 flags calls into math/rand, and this only stores the
+			// function, so golangci-lint's gosec reports nothing. It stays until CI's standalone gosec shows
+			// the same. #nosec rather than //nolint because both tools honour it.
+			randInt64N: rand.Int64N, // #nosec G404 -- reconnect jitter only; not security-sensitive
+		},
 	}
 	d.onWake = d.placeholderWake
 	d.onSweep = d.placeholderSweep
@@ -173,10 +192,12 @@ func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger) 
 }
 
 // validateDependencies returns the first failed check, wrapped in ErrInvalidDependency and naming
-// the dependency, in a fixed order: config, sweep interval, shutdown timeout, pools, Main,
-// Heartbeat, logger. The intervals are rechecked although config.Load validates them, because a
-// Config can be built elsewhere and time.NewTicker panics on a non-positive interval. Pools are
-// only nil-checked, never pinged.
+// the dependency, in this fixed order: config, sweep interval, shutdown timeout, pools, Main,
+// Heartbeat, logger, DATABASE_URL. New checks go last so existing failures keep their order and
+// message. Values config.Load already validates are rechecked because a Config can be built
+// directly: time.NewTicker panics on a non-positive interval, and a blank DATABASE_URL (trimmed,
+// as config.Load does) would let the driver fall back to environment and local-socket defaults.
+// Nothing is dialled; pools are only nil-checked.
 func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logger) error {
 	switch {
 	case cfg == nil:
@@ -195,6 +216,8 @@ func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logg
 		return fmt.Errorf("%w: Heartbeat pool is nil", ErrInvalidDependency)
 	case logger == nil:
 		return fmt.Errorf("%w: logger is nil", ErrInvalidDependency)
+	case strings.TrimSpace(cfg.DatabaseURL) == "":
+		return fmt.Errorf("%w: DATABASE_URL is empty", ErrInvalidDependency)
 	default:
 		return nil
 	}
@@ -284,11 +307,16 @@ func (d *Daemon) recordedOutcome() error {
 	return d.outcome
 }
 
-// runLoop alternates an idle wait (nextEvent) and a busy wait (awaitHandler) until the stop
-// signal. A stop while idle returns nil without creating a drain timer; a stop while a handler runs
-// goes to drain. The handler context is built on context.WithoutCancel(rootCtx), so root
-// cancellation never reaches handlers (and no propagation goroutine is started); it is cancelled
-// only by drain or when runLoop returns. Deferred calls stop the ticker and release it on every path.
+// runLoop alternates an idle wait (nextEvent) and a busy wait (awaitHandler) until stop. An idle
+// stop returns nil without creating a drain timer; a busy stop drains. Handlers get a context built
+// on WithoutCancel(rootCtx), so SIGTERM does not cancel them; only the drain bound or runLoop's
+// return does.
+//
+// The listener starts after "worker loop started" on a child of rootCtx, so root cancellation
+// reaches it directly; a Shutdown reaches it once the loop observes the stop and calls
+// stopListener. On a busy stop it is stopped before the drain, so it closes its connection while
+// the handler runs and its close does not eat into the drain bound. The last-registered defer
+// stops and awaits it, so it has exited before "worker loop stopped" is logged and Run returns.
 func (d *Daemon) runLoop(rootCtx context.Context) error {
 	ticker := d.newSweepTicker(d.sweepInterval)
 	defer ticker.Stop()
@@ -299,6 +327,9 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 		slog.Duration("sweep_interval", d.sweepInterval),
 		slog.Duration("shutdown_timeout", d.shutdownTimeout))
 	defer d.logger.InfoContext(rootCtx, "worker loop stopped")
+	listenCtx, stopListener := context.WithCancel(rootCtx)
+	listenerDone := d.startListener(listenCtx)
+	defer func() { stopListener(); <-listenerDone }()
 
 	sources := eventSources{wake: d.wake, tick: ticker.C()}
 	for {
@@ -307,12 +338,39 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
 			return nil
 		}
-		handlerDone := d.startHandler(handlerCtx, handler)
+		handlerDone := d.startGoroutine(handlerCtx, handler)
 		if d.awaitHandler(rootCtx, handlerDone) {
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
+			stopListener()
 			return d.drain(handlerDone, cancelHandler)
 		}
 	}
+}
+
+// listenerOwnsWakeSource reports whether d.wake is still the listener's channel (a channel compares
+// equal to its receive-only view). Replacing d.wake is the off switch: tests that inject their own
+// wake channel get no listener dials or log entries, with no extra flag.
+func (d *Daemon) listenerOwnsWakeSource() bool {
+	return d.listener != nil && d.wake == d.listener.wake
+}
+
+// startListener runs the listener under ctx through startGoroutine, so liveGoroutines counts it,
+// and returns a channel closed when it exits. If the listener is disabled or the stop is already
+// raised, it starts nothing (no connection attempt, no log entry) and returns a closed channel, so
+// runLoop can always wait on the result.
+func (d *Daemon) startListener(ctx context.Context) <-chan struct{} {
+	if !d.listenerOwnsWakeSource() || d.stopObserved(ctx) {
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
+	return d.startGoroutine(ctx, d.runListener)
+}
+
+// runListener runs the listener with Init's DATABASE_URL and logger until ctx is cancelled, giving
+// listener.run the shape startGoroutine expects.
+func (d *Daemon) runListener(ctx context.Context) {
+	d.listener.run(ctx, d.cfg.DatabaseURL, d.logger)
 }
 
 // stopObserved reports, without blocking, whether the stop signal is raised: rootCtx cancelled or
@@ -366,18 +424,18 @@ func (d *Daemon) nextEvent(rootCtx context.Context, sources *eventSources) (even
 	}
 }
 
-// startHandler runs h on a new goroutine, so the loop can still see stop while h runs, and returns
-// a channel closed when h returns. This is the Daemon's only go statement, enforced by
-// TestDaemon_GoroutineCreationSites; start any new goroutine here or under the same counter.
-// Defers run last-in first-out, so liveGoroutines is decremented before done closes and is 0
-// whenever Run has returned.
-func (d *Daemon) startHandler(ctx context.Context, h eventHandler) <-chan struct{} {
+// startGoroutine runs run on a new goroutine and returns a channel closed when it returns. It
+// starts the event handlers (so the loop can still see the stop while one runs) and the listener.
+// It is the package's only go statement, enforced by TestDaemon_GoroutineCreationSites, so
+// liveGoroutines counts every goroutine; start new ones here. The counter drops before done
+// closes, so it reads 0 once Run has returned.
+func (d *Daemon) startGoroutine(ctx context.Context, run func(context.Context)) <-chan struct{} {
 	done := make(chan struct{})
 	d.liveGoroutines.Add(1)
 	go func() {
 		defer close(done)
 		defer d.liveGoroutines.Add(-1)
-		h(ctx)
+		run(ctx)
 	}()
 	return done
 }

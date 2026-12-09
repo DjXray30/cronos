@@ -36,7 +36,7 @@ type recordedEntry struct {
 type logStore struct {
 	mu      sync.Mutex
 	entries []recordedEntry
-	changed chan struct{}
+	changed *broadcast
 	hookMsg string
 	hook    func()
 }
@@ -68,13 +68,12 @@ func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
 	s := h.store
 	s.mu.Lock()
 	s.entries = append(s.entries, recordedEntry{level: r.Level, msg: r.Message, attrs: attrs})
-	close(s.changed)
-	s.changed = make(chan struct{})
 	var hook func()
 	if s.hook != nil && s.hookMsg == r.Message {
 		hook, s.hook = s.hook, nil
 	}
 	s.mu.Unlock()
+	s.changed.notify()
 	if hook != nil {
 		hook()
 	}
@@ -91,25 +90,40 @@ func (h *recordingHandler) WithGroup(string) slog.Handler {
 }
 
 func newRecordingLogger() (*slog.Logger, *logStore) {
-	store := &logStore{changed: make(chan struct{})}
+	store := &logStore{changed: newBroadcast()}
 	return slog.New(&recordingHandler{store: store}), store
 }
 
 // waitForMessage blocks until an entry with msg is recorded and returns the first such entry.
 func (s *logStore) waitForMessage(t *testing.T, msg string) recordedEntry {
 	t.Helper()
-	for {
-		s.mu.Lock()
-		for _, e := range s.entries {
+	var first recordedEntry
+	s.waitUntil(t, func(entries []recordedEntry) bool {
+		for _, e := range entries {
 			if e.msg == msg {
-				s.mu.Unlock()
-				return e
+				first = e // looked up under s.mu: waitUntil runs pred with the store locked
+				return true
 			}
 		}
-		changed := s.changed
-		s.mu.Unlock()
-		<-changed
-	}
+		return false
+	})
+	return first
+}
+
+// waitUntil blocks until pred holds for the recorded entries. pred runs under the store lock.
+func (s *logStore) waitUntil(t *testing.T, pred func([]recordedEntry) bool) {
+	t.Helper()
+	s.changed.waitUntil(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return pred(s.entries)
+	})
+}
+
+// waitForMessageCount blocks until at least n entries with msg are recorded.
+func (s *logStore) waitForMessageCount(t *testing.T, msg string, n int) {
+	t.Helper()
+	s.changed.waitUntil(t, func() bool { return s.countMessage(msg) >= n })
 }
 
 func (s *logStore) countMessage(msg string) int {
@@ -210,7 +224,10 @@ func testPools(t *testing.T) (pools *db.Pools, mainConn, heartbeatConn *counting
 }
 
 func validConfig() *config.Config {
-	return &config.Config{ListenFallbackSweepSeconds: 30, ShutdownTimeoutSeconds: 15}
+	return &config.Config{
+		ListenFallbackSweepSeconds: 30, ShutdownTimeoutSeconds: 15,
+		DatabaseURL: "postgres://worker-test.invalid/cronos",
+	}
 }
 
 type dispatchRecorder struct {
@@ -403,6 +420,11 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 		c.ShutdownTimeoutSeconds = n
 		return c
 	}
+	withURL := func(u string) *config.Config {
+		c := validConfig()
+		c.DatabaseURL = u
+		return c
+	}
 	tests := []struct {
 		name   string
 		cfg    *config.Config
@@ -418,6 +440,10 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 		{"nil main", validConfig(), &db.Pools{Heartbeat: pools.Heartbeat}, logger, "Main pool is nil"},
 		{"nil heartbeat", validConfig(), &db.Pools{Main: pools.Main}, logger, "Heartbeat pool is nil"},
 		{"nil logger", validConfig(), pools, nil, "logger is nil"},
+		{"empty DATABASE_URL", withURL(""), pools, logger, "DATABASE_URL"},
+		{"whitespace DATABASE_URL", withURL("  \t"), pools, logger, "DATABASE_URL"},
+		{"empty DATABASE_URL after nil logger", withURL(""), pools, nil, "logger is nil"},
+		{"whitespace DATABASE_URL after nil logger", withURL("  \t"), pools, nil, "logger is nil"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -796,8 +822,8 @@ func TestDaemonRun_ClosedSweepTickSource(t *testing.T) { testClosedSource(t, fal
 
 func TestDaemonNew_ProductionPlaceholders(t *testing.T) {
 	d := New()
-	if d.wake != nil {
-		t.Error("production wake source is not nil")
+	if d.wake == nil || d.wake != d.listener.wake {
+		t.Error("production wake source is not the listener's channel")
 	}
 	if d.onWake == nil || d.onSweep == nil {
 		t.Fatal("production handlers are nil")
@@ -841,12 +867,12 @@ func TestDaemon_GoroutineCreationSites(t *testing.T) {
 		})
 		for _, decl := range file.Decls {
 			fn, isFunc := decl.(*ast.FuncDecl)
-			inStartHandler := isFunc && fn.Name.Name == "startHandler" && isDaemonPointerReceiver(fn)
+			inStartGoroutine := isFunc && fn.Name.Name == "startGoroutine" && isDaemonPointerReceiver(fn)
 			ast.Inspect(decl, func(n ast.Node) bool {
 				if g, ok := n.(*ast.GoStmt); ok {
 					pos := fset.Position(g.Pos()).String()
-					if !inStartHandler {
-						t.Errorf("%s: go statement outside (*Daemon).startHandler", pos)
+					if !inStartGoroutine {
+						t.Errorf("%s: go statement outside (*Daemon).startGoroutine", pos)
 					}
 					goStmts = append(goStmts, pos)
 				}
@@ -855,7 +881,7 @@ func TestDaemon_GoroutineCreationSites(t *testing.T) {
 		}
 	}
 	if len(goStmts) != 1 {
-		t.Errorf("found %d go statements %v, want exactly 1 in (*Daemon).startHandler", len(goStmts), goStmts)
+		t.Errorf("found %d go statements %v, want exactly 1 in (*Daemon).startGoroutine", len(goStmts), goStmts)
 	}
 }
 
