@@ -1,9 +1,10 @@
-// Package worker implements the Worker Daemon: a single-use lifecycle (Init, Run, Shutdown) and a
-// loop that runs one handler at a time for wake events and fallback sweep ticks. The stop signal
-// always wins over pending events, and the running handler then gets at most
-// SHUTDOWN_TIMEOUT_SECONDS. In production, wakes come from the LISTEN task_eligible listener, which
-// runs only during Run. Handlers are still placeholders, so the listener's own connection is the
-// package's only Datastore I/O; the pools are held but unused.
+// Package worker implements the Worker Daemon. A Daemon goes through Init, Run and Shutdown once
+// and cannot be restarted. Run handles one claim attempt at a time, started by either a wake from
+// the task_eligible LISTEN listener (which runs only during Run) or a fallback sweep tick; both go
+// through the same entry point. A stop signal beats any pending event, and an attempt already
+// running gets at most SHUTDOWN_TIMEOUT_SECONDS before its context is cancelled. Claiming is still
+// a placeholder, so the listener's connection is the only Datastore I/O; the pools are held but
+// unused.
 package worker
 
 import (
@@ -60,12 +61,26 @@ const (
 	stateStopped
 )
 
-// eventHandler handles one wake or sweep event. Its ctx is not cancelled by SIGINT/SIGTERM (root
-// cancellation), only when the drain bound expires, so in-flight work can finish. Handlers must
-// return promptly once ctx is cancelled: Run waits for them, so one that ignores cancellation keeps
-// Run from returning. Later slices must use this ctx, never the root context, as the heartbeat
-// parentCtx of TDD §9.
+// eventHandler handles one wake or sweep event. Root cancellation (SIGINT/SIGTERM) does not cancel
+// its ctx; only the drain bound expiring does, so in-flight work can finish. Run waits for the
+// handler, so it must return promptly once ctx is cancelled. Later slices must use this ctx, never
+// the root context, as the heartbeat parentCtx (TDD §9). The production handlers are claimOnWake
+// and claimOnSweep.
 type eventHandler func(ctx context.Context)
+
+// triggerSource records which event, wake or sweep, started a claim attempt. It is for logging and
+// diagnosis only; no behaviour may depend on it.
+type triggerSource string
+
+const (
+	// triggerWake marks an attempt started by the wake source: in production, a task_eligible
+	// notification or the wake the listener sends each time it (re)subscribes. Pending wakes
+	// coalesce, so one attempt can cover several.
+	triggerWake triggerSource = "wake"
+	// triggerSweep marks an attempt started by the fallback sweep tick, which fires every
+	// LISTEN_FALLBACK_SWEEP_SECONDS whether or not notifications arrive.
+	triggerSweep triggerSource = "sweep"
+)
 
 // timerSource is the part of a ticker or timer the loop uses, so tests can inject fakes and fire
 // them by hand. It has no Reset, so the drain bound cannot be restarted.
@@ -121,18 +136,23 @@ type Daemon struct {
 	newDrainTimer  func(time.Duration) timerSource
 	onWake         eventHandler
 	onSweep        eventHandler
+	// attemptClaim is the single claim-attempt entry point for wakes and sweeps.
+	// claimOnWake and claimOnSweep read it at call time, so a test that replaces it before Run sees
+	// both triggers. New sets it to placeholderClaimAttempt; S-15 replaces that.
+	attemptClaim func(ctx context.Context, source triggerSource)
 
-	// listener feeds wake from task_eligible notifications. New sets it; Run starts it only while wake
-	// is still its channel. Tests replace its seams, not the listener; it is nil only if a test sets it.
+	// listener feeds wake from task_eligible notifications. Run starts it only while wake is still
+	// the listener's channel, so a test that replaces wake disables it. Tests replace its seams, not
+	// the listener; it is nil only if a test sets it so.
 	listener *listener
 
 	liveGoroutines atomic.Int32
 }
 
 // New returns an Uninitialized Daemon with production wiring: a wake channel shared with the
-// listener, a real sweep ticker and drain timer, pgx connections, math/rand jitter, and placeholder
-// handlers that log at debug level. It does no I/O; Init supplies the dependencies and nothing
-// connects until Run.
+// listener, a real sweep ticker and drain timer, a pgx listener with math/rand reconnect jitter,
+// and wake and sweep handlers that both run the placeholder claim attempt. It does no I/O; Init
+// supplies the dependencies, and nothing connects until Run.
 func New() *Daemon {
 	wakeSignals := make(chan struct{}, 1)
 	d := &Daemon{
@@ -151,17 +171,30 @@ func New() *Daemon {
 			randInt64N: rand.Int64N, // #nosec G404 -- reconnect jitter only; not security-sensitive
 		},
 	}
-	d.onWake = d.placeholderWake
-	d.onSweep = d.placeholderSweep
+	d.onWake = d.claimOnWake
+	d.onSweep = d.claimOnSweep
+	d.attemptClaim = d.placeholderClaimAttempt
 	return d
 }
 
-func (d *Daemon) placeholderWake(ctx context.Context) {
-	d.logger.DebugContext(ctx, "worker placeholder handler", "source", "wake")
-}
+// claimOnWake is the production onWake handler. It only calls attemptClaim with triggerWake, so
+// attemptClaim stays the single claim-attempt entry point.
+func (d *Daemon) claimOnWake(ctx context.Context) { d.attemptClaim(ctx, triggerWake) }
 
-func (d *Daemon) placeholderSweep(ctx context.Context) {
-	d.logger.DebugContext(ctx, "worker placeholder handler", "source", "sweep")
+// claimOnSweep is the production onSweep handler. It only calls attemptClaim with triggerSweep, so
+// attemptClaim stays the single claim-attempt entry point.
+func (d *Daemon) claimOnSweep(ctx context.Context) { d.attemptClaim(ctx, triggerSweep) }
+
+// placeholderClaimAttempt is the production attemptClaim until S-15. It writes one debug entry
+// naming source and does no Task, Lease or Datastore work, leaving d.pools untouched.
+// It and its S-15 replacement must:
+//   - return promptly once ctx is cancelled, because Run waits for the attempt (O-1);
+//   - use ctx, never the root context, as the parent of any heartbeat or Task context (O-2);
+//   - start goroutines only through startGoroutine (O-3);
+//   - write exactly one debug entry per attempt with a source attribute; S-15 may add others (O-5);
+//   - behave the same whatever source is.
+func (d *Daemon) placeholderClaimAttempt(ctx context.Context, source triggerSource) {
+	d.logger.DebugContext(ctx, "worker placeholder handler", "source", string(source))
 }
 
 // Init validates cfg, pools and logger, stores them along with the sweep interval and drain bound
