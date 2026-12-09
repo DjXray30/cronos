@@ -65,7 +65,7 @@ func (r *claimRecorder) withBlockingAttempt(d *Daemon) *blockingHandler {
 
 // useProductionHandlers restores the production per-source handlers, claimOnWake and claimOnSweep,
 // which the shared fixtures replace with dispatch recorders. attemptClaim stays the production
-// placeholder. Call it before Run.
+// claim attempt. Call it before Run.
 func useProductionHandlers(td *testDaemon) {
 	td.d.onWake = td.d.claimOnWake
 	td.d.onSweep = td.d.claimOnSweep
@@ -589,14 +589,17 @@ func TestSweep_ResourceRelease(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// User Story 3 (TC-88): the production placeholder claim attempt and its log entries.
+// User Story 3 (TC-88): the production claim attempt, its log entries and its pool discipline.
 // ---------------------------------------------------------------------------
 
 func TestClaimAttempt_ProductionLogEntries(t *testing.T) {
 	t.Run("direct", func(t *testing.T) {
+		pools, _, _ := newClaimFakePools(t)
 		d := New()
 		logger, logs := newRecordingLogger()
-		d.logger = logger
+		if err := d.Init(validConfig(), pools, logger); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
 		d.attemptClaim(context.Background(), triggerSweep)
 		d.attemptClaim(context.Background(), triggerWake)
 		entries := logs.snapshot()
@@ -605,17 +608,17 @@ func TestClaimAttempt_ProductionLogEntries(t *testing.T) {
 		}
 		for i, want := range []string{"sweep", "wake"} {
 			e := entries[i]
-			if e.level != slog.LevelDebug || e.msg != "worker placeholder handler" ||
-				len(e.attrs) != 1 || e.attrs["source"] != any(want) {
-				t.Errorf("entry %d = %+v, want DEBUG %q with only source=%q (a string)",
-					i, e, "worker placeholder handler", want)
+			if e.level != slog.LevelDebug || e.msg != "worker claim attempt" ||
+				len(e.attrs) != 2 || e.attrs["source"] != any(want) || e.attrs["outcome"] != any("none") {
+				t.Errorf("entry %d = %+v, want DEBUG %q with only source=%q and outcome=\"none\" (strings)",
+					i, e, "worker claim attempt", want)
 			}
 		}
 	})
 
 	t.Run("idle run", func(t *testing.T) {
 		const firings = 50
-		pools, _, _ := testPools(t)
+		pools, _, _ := newClaimFakePools(t)
 		td := newTestDaemon(t, pools)
 		useProductionHandlers(td)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -623,44 +626,48 @@ func TestClaimAttempt_ProductionLogEntries(t *testing.T) {
 		waitLoopRunning(t, td)
 		for i := 1; i <= firings; i++ {
 			td.ticker.fire()
-			td.logs.waitForMessageCount(t, "worker placeholder handler", i)
+			td.logs.waitForMessageCount(t, "worker claim attempt", i)
 		}
 		stopAndRequireNil(t, cancel, result)
 		allowedInfo := map[string]bool{
 			"worker loop started": true, "worker stop signal observed": true, "worker loop stopped": true,
 		}
-		placeholders := 0
+		attempts := 0
 		for _, e := range td.logs.snapshot() {
-			if e.msg == "worker placeholder handler" {
-				placeholders++
-				if e.level != slog.LevelDebug || e.attrs["source"] != any("sweep") {
-					t.Errorf("placeholder entry %+v, want DEBUG with source=\"sweep\"", e)
+			if e.msg == "worker claim attempt" {
+				attempts++
+				if e.level != slog.LevelDebug || len(e.attrs) != 2 ||
+					e.attrs["source"] != any("sweep") || e.attrs["outcome"] != any("none") {
+					t.Errorf("claim attempt entry %+v, want DEBUG with only source=\"sweep\" and outcome=\"none\"", e)
 				}
 			}
 			if e.level >= slog.LevelInfo && !allowedInfo[e.msg] {
 				t.Errorf("unexpected entry at %s: %q", e.level, e.msg)
 			}
 		}
-		if placeholders != firings {
-			t.Errorf("%d placeholder entries, want %d", placeholders, firings)
+		if attempts != firings {
+			t.Errorf("%d claim attempt entries, want %d", attempts, firings)
 		}
 	})
 }
 
-func TestClaimAttempt_ProductionLeavesPoolsUntouched(t *testing.T) {
-	pools, mainConn, heartbeatConn := testPools(t)
+func TestClaimAttempt_ProductionPoolDiscipline(t *testing.T) {
+	pools, mainConn, heartbeatConn := newClaimFakePools(t)
 	td := newTestDaemon(t, pools)
 	useProductionHandlers(td)
 	ctx, cancel := context.WithCancel(t.Context())
 	result := startRun(ctx, t, td)
 	waitLoopRunning(t, td)
 	td.wake <- struct{}{}
-	td.logs.waitForMessageCount(t, "worker placeholder handler", 1)
+	td.logs.waitForMessageCount(t, "worker claim attempt", 1)
 	td.ticker.fire()
-	td.logs.waitForMessageCount(t, "worker placeholder handler", 2)
+	td.logs.waitForMessageCount(t, "worker claim attempt", 2)
 	stopAndRequireNil(t, cancel, result)
-	if m, h := mainConn.connects.Load(), heartbeatConn.connects.Load(); m != 0 || h != 0 {
-		t.Errorf("Connect calls main=%d heartbeat=%d, want 0 and 0", m, h)
+	if stmts := mainConn.recorded(); len(stmts) != 2 || stmts[0].query != claimStatement || stmts[1].query != claimStatement {
+		t.Errorf("Main pool recorded %d statements, want 2 claim statements", len(stmts))
+	}
+	if h := heartbeatConn.counts().connects; h != 0 {
+		t.Errorf("Heartbeat pool Connect calls = %d, want 0", h)
 	}
 	for name, p := range map[string]*sql.DB{"Main": pools.Main, "Heartbeat": pools.Heartbeat} {
 		conn, err := p.Conn(cancelledContext())

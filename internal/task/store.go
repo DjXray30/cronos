@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"cronos/internal/db"
 )
 
 var (
@@ -203,8 +205,5 @@ func wrapDatastoreError(ctx context.Context, err error) error {
 // another error, such as sql.ErrTxDone, for a cancelled or expired context. Transition and
 // PromoteTasksWithoutPrerequisites share it.
 func wrapDatastoreErrorAs(ctx context.Context, op string, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-		return fmt.Errorf("task store: %s: %w: %w", op, ctxErr, err)
-	}
-	return fmt.Errorf("task store: %s: %w", op, err)
+	return fmt.Errorf("task store: %s: %w", op, db.JoinContextError(ctx, err))
 }

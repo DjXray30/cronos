@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"cronos/internal/db"
 	"cronos/internal/task"
 )
 
@@ -217,9 +218,10 @@ func (Store) Insert(ctx context.Context, h DatastoreHandle, in NewWorkflow) (_ W
 		return Workflow{}, wrapDatastoreError(ctx, "insert", err)
 	}
 	defer func() {
-		// ErrTxDone is expected: database/sql returns it after any Commit call,
-		// even a failed one, and after it rolls back on cancellation.
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+		// Roll back on every return. RollbackUnlessDone drops sql.ErrTxDone, which follows any Commit,
+		// even a failed one, or database/sql's own rollback on cancellation; any other rollback error
+		// is joined into err.
+		if rbErr := db.RollbackUnlessDone(tx); rbErr != nil {
 			err = errors.Join(err, fmt.Errorf("workflow store: insert: rollback: %w", rbErr))
 		}
 	}()
@@ -430,8 +432,5 @@ func wrapDatastoreError(ctx context.Context, op string, err error) error {
 // doesn't already match ctx.Err(), it wraps both, because database/sql may report another error,
 // such as sql.ErrTxDone, for a cancelled or expired context. Store and Service.create share it.
 func wrapWithContextError(ctx context.Context, prefix string, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-		return fmt.Errorf("%s: %w: %w", prefix, ctxErr, err)
-	}
-	return fmt.Errorf("%s: %w", prefix, err)
+	return fmt.Errorf("%s: %w", prefix, db.JoinContextError(ctx, err))
 }

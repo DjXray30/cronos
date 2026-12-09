@@ -2,11 +2,12 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
+
+	"cronos/internal/uuid"
 )
 
 // maxRequestBodyBytes is the most request-body bytes a handler can read.
@@ -14,14 +15,6 @@ const maxRequestBodyBytes = 256 << 20
 
 // requestIDHeader is the response header that carries the request ID.
 const requestIDHeader = "X-Request-ID"
-
-// RFC 9562 bit masks applied to the random bytes of a UUIDv4.
-const (
-	uuidVersionMask = 0x0f // clears the version nibble of byte 6
-	uuidVersion4    = 0x40 // sets version field to 4 in byte 6
-	uuidVariantMask = 0x3f // clears the variant bits of byte 8
-	uuidVariantRFC  = 0x80 // sets RFC 9562 variant (10xx) in byte 8
-)
 
 // requestIDKey is the private context key under which RequestIDInjector stores the request ID.
 type requestIDKey struct{}
@@ -57,11 +50,7 @@ func RequestIDFromContext(ctx context.Context) string {
 
 // newRequestID returns a fresh lowercase UUIDv4 (xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx).
 func newRequestID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:]) // intentional discard: crypto/rand.Read never returns an error since Go 1.24 (module floor: go 1.25)
-	b[6] = b[6]&uuidVersionMask | uuidVersion4
-	b[8] = b[8]&uuidVariantMask | uuidVariantRFC
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return uuid.NewV4()
 }
 
 // OTelSpanCreator is where request tracing will go in S-24.

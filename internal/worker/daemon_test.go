@@ -226,7 +226,7 @@ func testPools(t *testing.T) (pools *db.Pools, mainConn, heartbeatConn *counting
 func validConfig() *config.Config {
 	return &config.Config{
 		ListenFallbackSweepSeconds: 30, ShutdownTimeoutSeconds: 15,
-		DatabaseURL: "postgres://worker-test.invalid/cronos",
+		DatabaseURL: "postgres://worker-test.invalid/cronos", LeaseTTLSeconds: 30,
 	}
 }
 
@@ -425,6 +425,12 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 		c.DatabaseURL = u
 		return c
 	}
+	withLeaseTTL := func(n int, u string) *config.Config {
+		c := validConfig()
+		c.LeaseTTLSeconds = n
+		c.DatabaseURL = u
+		return c
+	}
 	tests := []struct {
 		name   string
 		cfg    *config.Config
@@ -444,6 +450,9 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 		{"whitespace DATABASE_URL", withURL("  \t"), pools, logger, "DATABASE_URL"},
 		{"empty DATABASE_URL after nil logger", withURL(""), pools, nil, "logger is nil"},
 		{"whitespace DATABASE_URL after nil logger", withURL("  \t"), pools, nil, "logger is nil"},
+		{"lease TTL zero", withLeaseTTL(0, validConfig().DatabaseURL), pools, logger, "LEASE_TTL_SECONDS must be greater than 0 (got 0)"},
+		{"lease TTL negative", withLeaseTTL(-1, validConfig().DatabaseURL), pools, logger, "LEASE_TTL_SECONDS must be greater than 0 (got -1)"},
+		{"lease TTL zero after empty DATABASE_URL", withLeaseTTL(0, ""), pools, logger, "DATABASE_URL is empty"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -820,7 +829,7 @@ func TestDaemonRun_ClosedWakeSource(t *testing.T) { testClosedSource(t, true) }
 
 func TestDaemonRun_ClosedSweepTickSource(t *testing.T) { testClosedSource(t, false) }
 
-func TestDaemonNew_ProductionPlaceholders(t *testing.T) {
+func TestDaemonNew_ProductionHandlers(t *testing.T) {
 	d := New()
 	if d.wake == nil || d.wake != d.listener.wake {
 		t.Error("production wake source is not the listener's channel")
@@ -828,18 +837,22 @@ func TestDaemonNew_ProductionPlaceholders(t *testing.T) {
 	if d.onWake == nil || d.onSweep == nil {
 		t.Fatal("production handlers are nil")
 	}
+	pools, _, _ := newClaimFakePools(t)
 	logger, logs := newRecordingLogger()
-	d.logger = logger
+	if err := d.Init(validConfig(), pools, logger); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
 	d.onWake(context.Background())
 	d.onSweep(context.Background())
 	entries := logs.snapshot()
 	if len(entries) != 2 {
-		t.Fatalf("placeholders logged %d entries, want 2: %+v", len(entries), entries)
+		t.Fatalf("handlers logged %d entries, want 2: %+v", len(entries), entries)
 	}
 	for i, source := range []string{"wake", "sweep"} {
 		e := entries[i]
-		if e.level != slog.LevelDebug || e.msg != "worker placeholder handler" || e.attrs["source"] != source || len(e.attrs) != 1 {
-			t.Errorf("entry %d = %s %q %v, want DEBUG \"worker placeholder handler\" source=%s", i, e.level, e.msg, e.attrs, source)
+		if e.level != slog.LevelDebug || e.msg != "worker claim attempt" || len(e.attrs) != 2 ||
+			e.attrs["source"] != source || e.attrs["outcome"] != "none" {
+			t.Errorf("entry %d = %s %q %v, want DEBUG \"worker claim attempt\" source=%s outcome=none", i, e.level, e.msg, e.attrs, source)
 		}
 	}
 }

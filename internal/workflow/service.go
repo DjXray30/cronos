@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"cronos/internal/db"
 	"cronos/internal/task"
 )
 
@@ -73,10 +74,10 @@ type Service struct {
 	tasks     eligibilityPromoter
 }
 
-// NewService returns a Service using the S-09 Workflow and Task stores on db, the pool each
-// submission opens its transaction on.
-func NewService(db Datastore) *Service {
-	return &Service{db: db, workflows: Store{}, tasks: task.Store{}}
+// NewService returns a Service using the S-09 Workflow and Task stores. Each submission begins its
+// transaction on datastore.
+func NewService(datastore Datastore) *Service {
+	return &Service{db: datastore, workflows: Store{}, tasks: task.Store{}}
 }
 
 // Submit returns the Workflow stored under in.IdempotencyKey, creating it if the key is new.
@@ -120,10 +121,10 @@ func (s *Service) create(ctx context.Context, in NewWorkflow) (_ Workflow, creat
 		return Workflow{}, false, wrapWithContextError(ctx, "workflow service: submit: begin", err)
 	}
 	defer func() {
-		// Roll back on every return; after a successful Commit this is a no-op. sql.ErrTxDone is expected
-		// after any Commit call, even a failed one, and after database/sql has rolled back on
-		// cancellation. Any other rollback error is joined into err, not dropped.
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+		// Roll back on every return. RollbackUnlessDone drops sql.ErrTxDone, which follows any Commit,
+		// even a failed one, or database/sql's own rollback on cancellation; any other rollback error
+		// is joined into err.
+		if rbErr := db.RollbackUnlessDone(tx); rbErr != nil {
 			err = errors.Join(err, fmt.Errorf("workflow service: submit: rollback: %w", rbErr))
 		}
 	}()
