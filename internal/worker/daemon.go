@@ -1,9 +1,9 @@
-// Package worker implements the Worker Daemon. A Daemon goes through Init, Run and Shutdown once
-// and cannot be restarted. During Run, wakes from the task_eligible LISTEN listener (which runs
-// only during Run) and fallback sweep ticks trigger the same claim attempt, one at a time; each
-// attempt claims at most one Eligible Task on the Main pool. A stop wins over pending events, and a
-// running attempt gets at most SHUTDOWN_TIMEOUT_SECONDS before its context is cancelled. The
-// Heartbeat pool is held but not yet used.
+// Package worker implements the Worker Daemon. A Daemon runs Init, Run and Shutdown once and cannot
+// be restarted. During Run, task_eligible notifications and fallback sweep ticks trigger the same
+// claim attempt; attempts never overlap, and each claims at most one Eligible Task on the Main pool.
+// A stop request beats pending events, and an attempt still running gets SHUTDOWN_TIMEOUT_SECONDS
+// to finish before its context is cancelled. While a claimed Task's downstream step runs, its Lease
+// is renewed on the Heartbeat pool; for now that step returns at once.
 package worker
 
 import (
@@ -110,10 +110,11 @@ type eventSources struct {
 	tick <-chan time.Time
 }
 
-// Daemon is the Worker Daemon. It moves once through Uninitialized, Initialized, Running and
-// Stopped, and cannot be restarted. Its methods are safe for concurrent use: one mutex serialises
-// them. Claims use the Main pool; the Heartbeat pool is held but unused. The caller owns both pools;
-// the Daemon never closes them. Create it with New; the zero value is not usable.
+// Daemon is the Worker Daemon. Its state only moves forward (Uninitialized, Initialized, Running,
+// Stopped), so a stopped Daemon must be replaced, not restarted. Methods are safe for concurrent
+// use. Claims use the Main pool and Lease renewals the Heartbeat pool, so claim traffic cannot
+// starve renewals; the caller owns both pools and must close them. Create it with New; the zero
+// value is not usable.
 type Daemon struct {
 	mu                sync.Mutex
 	state             lifecycleState
@@ -143,6 +144,18 @@ type Daemon struct {
 	// claimOnWake and claimOnSweep read it on each call, so a test that replaces it before Run
 	// receives both wakes and sweeps.
 	attemptClaim func(ctx context.Context, source triggerSource)
+	// newHeartbeatTicker creates the ticker that paces one claimed Task's renewals. New sets a real
+	// ticker, which keeps at most one missed tick; tests replace it to fire ticks by hand.
+	newHeartbeatTicker func(time.Duration) timerSource
+	// withRenewalBound derives the context one renewal runs under, ending after bound. New sets it to
+	// context.WithTimeout; tests replace it to expire the bound without waiting. The renewal always
+	// calls the returned CancelFunc before returning.
+	withRenewalBound func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
+	// handleClaimedTask is the downstream step for a claimed Task. It runs under the heartbeat-derived
+	// context, which is cancelled if the Lease is lost, a renewal fails or the drain bound expires,
+	// so it must stop when that context ends. Its return ends the heartbeat. New sets it to the
+	// no-op ignoreClaimedTask.
+	handleClaimedTask func(ctx context.Context, task claimedTask)
 
 	// listener feeds wake from task_eligible notifications. Run starts it only while wake is still
 	// the listener's channel, so a test that replaces wake disables it. Tests replace its seams, not
@@ -152,11 +165,12 @@ type Daemon struct {
 	liveGoroutines atomic.Int32
 }
 
-// New returns an Uninitialized Daemon with production wiring: a wake channel shared with the
-// listener, a real sweep ticker and drain timer, a pgx listener with math/rand reconnect jitter,
-// wake and sweep handlers that both call attemptClaim, and a Worker identity built from the host
-// name and random text. It reads the host name but does no Datastore or network I/O; Init supplies
-// the dependencies, and nothing connects until Run.
+// New returns an Uninitialized Daemon with production defaults for every test seam: the pgx
+// listener sharing the wake channel (math/rand reconnect jitter), real sweep and heartbeat tickers
+// and drain timer, context.WithTimeout as the renewal bound, attemptClaim behind both the wake and
+// sweep handlers, and the no-op ignoreClaimedTask as the downstream step. The Worker identity is
+// the host name plus random text. New reads the host name but does no Datastore or network I/O;
+// Init supplies dependencies and Run connects.
 func New() *Daemon {
 	wakeSignals := make(chan struct{}, 1)
 	d := &Daemon{
@@ -166,6 +180,11 @@ func New() *Daemon {
 		wake:           wakeSignals,
 		newSweepTicker: newStdTicker,
 		newDrainTimer:  newStdTimer,
+
+		newHeartbeatTicker: newStdTicker,
+		withRenewalBound:   context.WithTimeout,
+		handleClaimedTask:  ignoreClaimedTask,
+
 		listener: &listener{
 			wake:          wakeSignals,
 			connect:       connectPgxListener,
@@ -202,27 +221,38 @@ const (
 	claimOutcomeFailed claimOutcome = "failed"
 )
 
-// claimOneTask is the production attemptClaim: one claim on the Main pool with the Daemon's Worker
-// identity and LEASE_TTL_SECONDS, then logging. It does not retry, execute, heartbeat, commit or
-// release the Task. This and any later version must:
+// claimOneTask is the production attemptClaim. It claims at most one Task on the Main pool, logs
+// the attempt, and for a claimed Task runs holdClaimedTask, which renews the Lease on the Heartbeat
+// pool while the downstream step runs. It never retries, executes, commits or releases the Task.
+// This and any replacement must:
 //   - return promptly once ctx is cancelled, because Run waits for the attempt (O-1);
 //   - parent any heartbeat or Task context on ctx, never the root context (O-2);
 //   - start goroutines only through startGoroutine (O-3);
 //   - write exactly one debug entry per attempt, with a source attribute (O-5);
-//   - behave the same for wakes and sweeps.
+//   - treat wakes and sweeps the same.
 func (d *Daemon) claimOneTask(ctx context.Context, source triggerSource) {
 	task, outcome, err := d.claimWithDaemonDependencies(ctx)
 	d.logClaimAttempt(ctx, source, outcome, task.id, err)
+	if outcome == claimOutcomeClaimed {
+		d.holdClaimedTask(ctx, task)
+	}
 }
 
-// claimWithDaemonDependencies runs claimTask with the Daemon's Main pool, Worker identity and
-// LEASE_TTL_SECONDS and classifies the result. If Init never supplied a dependency it does no I/O
-// and returns an error naming it, with ctx.Err() joined in once ctx has ended.
+// claimWithDaemonDependencies claims with the Daemon's Main pool, Worker identity and
+// LEASE_TTL_SECONDS, and classifies the result as claimed, none or failed. A Daemon that skipped
+// Init may lack a dependency or hold a HEARTBEAT_INTERVAL_SECONDS that Init would reject; either
+// fails here with no I/O, so no Task is claimed whose heartbeat ticker would panic. Those errors get
+// ctx.Err() joined once ctx has ended, so cancellation during shutdown is not reported as an
+// unexpected failure.
 func (d *Daemon) claimWithDaemonDependencies(ctx context.Context) (claimedTask, claimOutcome, error) {
 	if err := d.missingClaimDependency(); err != nil {
 		// err is already this package's ErrInvalidDependency error; JoinContextError adds only
 		// ctx.Err(), so the warning keeps the dependency's fixed text.
 		return claimedTask{}, claimOutcomeFailed, db.JoinContextError(ctx, err) //nolint:wrapcheck // already ours; see above
+	}
+	if err := heartbeatIntervalError("claim attempt: ", d.cfg.HeartbeatIntervalSeconds, d.cfg.LeaseTTLSeconds); err != nil {
+		// Same as above: err is already our ErrInvalidDependency, so only ctx.Err() is joined.
+		return claimedTask{}, claimOutcomeFailed, db.JoinContextError(ctx, err) //nolint:wrapcheck // our ErrInvalidDependency; see above
 	}
 	task, claimed, err := claimTask(ctx, d.pools.Main, d.workerIdentity, d.cfg.LeaseTTLSeconds)
 	switch {
@@ -267,7 +297,7 @@ func (d *Daemon) logClaimAttempt(ctx context.Context, source triggerSource, outc
 	if outcome == claimOutcomeFailed && !ownCancellation {
 		d.logger.WarnContext(ctx, "worker claim failed",
 			slog.String("source", string(source)),
-			slog.String("error", d.redactClaimError(err)))
+			slog.String("error", d.redactError(err)))
 	}
 	attrs := []any{slog.String("source", string(source)), slog.String("outcome", string(outcome))}
 	if outcome == claimOutcomeClaimed {
@@ -276,11 +306,11 @@ func (d *Daemon) logClaimAttempt(ctx context.Context, source triggerSource, outc
 	d.logger.DebugContext(ctx, "worker claim attempt", attrs...)
 }
 
-// redactClaimError returns err's text with DATABASE_URL and every form of its password masked,
-// using the listener's redactor. With no config or a blank DATABASE_URL it returns the text as is,
-// because the redactor would otherwise take passwords from the environment. It takes no ctx: the
-// redactor's pgconn.ParseConfig accepts none, though it may read .pgpass or pg_service.conf.
-func (d *Daemon) redactClaimError(err error) string {
+// redactError returns err's text with DATABASE_URL and every form of its password masked, using
+// the listener's redactor. With no config or a blank DATABASE_URL it returns the text unchanged,
+// because the redactor would then take passwords from the environment. It has no ctx because the
+// redactor's pgconn.ParseConfig takes none, though it may read .pgpass or pg_service.conf.
+func (d *Daemon) redactError(err error) string {
 	if d.cfg == nil || strings.TrimSpace(d.cfg.DatabaseURL) == "" {
 		return err.Error()
 	}
@@ -314,12 +344,12 @@ func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger) 
 	return nil
 }
 
-// validateDependencies returns the first failed check, wrapped in ErrInvalidDependency and naming
-// the dependency, in this order: config, sweep interval, shutdown timeout, pools, Main, Heartbeat,
-// logger, DATABASE_URL, Lease TTL. Add new checks at the end so existing failures keep their order
-// and text. Checks config.Load already makes are repeated because a Config can be built directly:
-// time.NewTicker panics on a non-positive interval, and a blank DATABASE_URL (after trimming) lets
-// the driver fall back to environment and local-socket defaults. Pools are nil-checked, not dialled.
+// validateDependencies returns the first failed check as an ErrInvalidDependency naming the
+// dependency, in this order: config, sweep interval, shutdown timeout, pools, Main, Heartbeat,
+// logger, DATABASE_URL, Lease TTL, heartbeat interval. Add new checks at the end so existing
+// failures keep their order and text. Some checks repeat config.Load's because a Config can be
+// built by hand: a non-positive interval panics time.NewTicker, and a blank DATABASE_URL lets the
+// driver fall back to environment and local-socket defaults. Pools are nil-checked, not dialled.
 func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logger) error {
 	switch {
 	case cfg == nil:
@@ -344,7 +374,7 @@ func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logg
 		return fmt.Errorf("%w: LEASE_TTL_SECONDS must be greater than 0 (got %d)",
 			ErrInvalidDependency, cfg.LeaseTTLSeconds)
 	default:
-		return nil
+		return heartbeatIntervalError("", cfg.HeartbeatIntervalSeconds, cfg.LeaseTTLSeconds)
 	}
 }
 

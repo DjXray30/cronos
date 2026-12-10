@@ -227,6 +227,7 @@ func validConfig() *config.Config {
 	return &config.Config{
 		ListenFallbackSweepSeconds: 30, ShutdownTimeoutSeconds: 15,
 		DatabaseURL: "postgres://worker-test.invalid/cronos", LeaseTTLSeconds: 30,
+		HeartbeatIntervalSeconds: 10,
 	}
 }
 
@@ -453,6 +454,15 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 		{"lease TTL zero", withLeaseTTL(0, validConfig().DatabaseURL), pools, logger, "LEASE_TTL_SECONDS must be greater than 0 (got 0)"},
 		{"lease TTL negative", withLeaseTTL(-1, validConfig().DatabaseURL), pools, logger, "LEASE_TTL_SECONDS must be greater than 0 (got -1)"},
 		{"lease TTL zero after empty DATABASE_URL", withLeaseTTL(0, ""), pools, logger, "DATABASE_URL is empty"},
+		{"heartbeat interval zero", func() *config.Config { c := validConfig(); c.HeartbeatIntervalSeconds = 0; return c }(), pools, logger, "HEARTBEAT_INTERVAL_SECONDS must be greater than 0 (got 0)"},
+		{"heartbeat interval negative", func() *config.Config { c := validConfig(); c.HeartbeatIntervalSeconds = -1; return c }(), pools, logger, "HEARTBEAT_INTERVAL_SECONDS must be greater than 0 (got -1)"},
+		{"heartbeat interval exactly half lease TTL", func() *config.Config { c := validConfig(); c.HeartbeatIntervalSeconds = 15; return c }(), pools, logger, "HEARTBEAT_INTERVAL_SECONDS must be less than LEASE_TTL_SECONDS / 2 (got 15 and 30)"},
+		{"heartbeat interval more than half lease TTL", func() *config.Config { c := validConfig(); c.HeartbeatIntervalSeconds = 20; return c }(), pools, logger, "HEARTBEAT_INTERVAL_SECONDS must be less than LEASE_TTL_SECONDS / 2 (got 20 and 30)"},
+		{"heartbeat interval zero after lease TTL zero", func() *config.Config {
+			c := validConfig()
+			c.HeartbeatIntervalSeconds, c.LeaseTTLSeconds = 0, 0
+			return c
+		}(), pools, logger, "LEASE_TTL_SECONDS must be greater than 0 (got 0)"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

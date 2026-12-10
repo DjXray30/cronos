@@ -1,0 +1,234 @@
+package worker
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"cronos/internal/db"
+)
+
+// renewalStatement is TDD §4's Lease Renewal, unchanged apart from whitespace and the trailing ';'
+// (a test compares them). It matches only id, Lease token and Worker identity, not state or
+// expires_at, so a lapsed Lease that nobody has reclaimed is still renewed. The new expiry comes
+// from the Datastore's clock, not the Worker's.
+// $1 = Lease TTL in seconds, $2 = Task id, $3 = Lease token, $4 = Worker identity.
+const renewalStatement = `UPDATE tasks
+SET expires_at = NOW() + ($1 * INTERVAL '1 second')
+WHERE id = $2 AND lease_token = $3 AND worker_id = $4`
+
+var (
+	// errInvalidRenewalInput is wrapped by every renewLease argument error. Those return before any
+	// Datastore call; match them with errors.Is.
+	errInvalidRenewalInput = errors.New("worker: invalid renewal input")
+	// errUnexpectedRenewalRowCount is wrapped when a renewal matches neither 0 nor 1 rows. The id
+	// primary key rules that out, but "renewed" means exactly one row, so any other count fails.
+	errUnexpectedRenewalRowCount = errors.New("worker: renewal: unexpected matched row count")
+	// errLeaseLost is the heartbeat-derived context's cause when a renewal matched no row: the Lease
+	// was cleared or another Worker holds the Task. Downstream code that sees
+	// errors.Is(context.Cause(ctx), errLeaseLost) must stop without committing.
+	errLeaseLost = errors.New("worker: lease lost")
+	// errHeartbeatFailed is the heartbeat-derived context's cause when a renewal errors or outlasts
+	// its bound; it wraps the renewal error. The Lease may still be held, but ownership is unproven,
+	// so downstream code that sees errors.Is(context.Cause(ctx), errHeartbeatFailed) must not commit.
+	errHeartbeatFailed = errors.New("worker: heartbeat failed")
+)
+
+// renewalDatastore is the one Heartbeat pool method renewLease needs, so tests can fake it. *sql.DB
+// satisfies it.
+type renewalDatastore interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// lease identifies the Lease a renewal extends: the claimed Task's id, its Lease token and the
+// holding Worker's identity. The token is secret: never log it or put it in an error.
+type lease struct {
+	taskID, token, workerIdentity string
+}
+
+// heartbeat holds one claimed Task's heartbeat settings: the Lease, the TTL each renewal sets, the
+// renewal interval, and the cancel function of the heartbeat-derived context. The context itself
+// is passed as an argument, not stored.
+type heartbeat struct {
+	lease           lease
+	leaseTTLSeconds int
+	interval        time.Duration
+	cancel          context.CancelCauseFunc
+}
+
+// renewLease runs one Lease Renewal on ds, a single statement outside any transaction. It returns
+// (true, nil) when one row matched, (false, nil) when none did (Lease lost), and (false, err) on
+// failure. Bad arguments and an already-ended ctx fail before any Datastore call. Errors never
+// contain the Lease token and, apart from argument errors, match ctx.Err() once ctx has ended.
+func renewLease(ctx context.Context, ds renewalDatastore, l lease, leaseTTLSeconds int) (renewed bool, err error) {
+	if inputErr := validateRenewalInput(ds, l, leaseTTLSeconds); inputErr != nil {
+		return false, inputErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, fmt.Errorf("worker: renewal: %w", ctxErr)
+	}
+	result, err := ds.ExecContext(ctx, renewalStatement, leaseTTLSeconds, l.taskID, l.token, l.workerIdentity)
+	if err != nil {
+		return false, wrapRenewalError(ctx, "statement", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, wrapRenewalError(ctx, "rows affected", err)
+	}
+	switch n {
+	case 1:
+		return true, nil
+	case 0:
+		return false, nil
+	default:
+		return false, fmt.Errorf("%w: %d rows matched, want 0 or 1", errUnexpectedRenewalRowCount, n)
+	}
+}
+
+// validateRenewalInput returns the first failed check, wrapped in errInvalidRenewalInput, in this
+// order: nil ds, empty Task id, empty Lease token, blank Worker identity, identity longer than
+// maxWorkerIdentityLength runes (Postgres counts VARCHAR length in characters), non-positive Lease
+// TTL. Messages name the field, never the token.
+func validateRenewalInput(ds renewalDatastore, l lease, leaseTTLSeconds int) error {
+	switch n := utf8.RuneCountInString(l.workerIdentity); {
+	case ds == nil:
+		return fmt.Errorf("%w: Datastore handle is nil", errInvalidRenewalInput)
+	case l.taskID == "":
+		return fmt.Errorf("%w: Task id is empty", errInvalidRenewalInput)
+	case l.token == "":
+		return fmt.Errorf("%w: Lease token is empty", errInvalidRenewalInput)
+	case strings.TrimSpace(l.workerIdentity) == "":
+		return fmt.Errorf("%w: Worker identity is empty", errInvalidRenewalInput)
+	case n > maxWorkerIdentityLength:
+		return fmt.Errorf("%w: Worker identity exceeds %d characters (got %d)",
+			errInvalidRenewalInput, maxWorkerIdentityLength, n)
+	case leaseTTLSeconds <= 0:
+		return fmt.Errorf("%w: Lease TTL must be greater than 0 (got %d)", errInvalidRenewalInput, leaseTTLSeconds)
+	default:
+		return nil
+	}
+}
+
+// wrapRenewalError prefixes err with "worker: renewal: <step>:" and, once ctx has ended, joins
+// ctx.Err(), so a timeout or cancellation stays matchable even if the driver reports another error.
+func wrapRenewalError(ctx context.Context, step string, err error) error {
+	return fmt.Errorf("worker: renewal: %s: %w", step, db.JoinContextError(ctx, err))
+}
+
+// heartbeatIntervalError returns nil, or an ErrInvalidDependency naming the broken rule: the
+// interval must be positive and less than half of LEASE_TTL_SECONDS. scope prefixes the message: ""
+// from Init, "claim attempt: " from a claim attempt. interval > (ttl-1)/2 is config.Load's
+// 2*interval >= ttl without the overflow. The half-TTL rule is skipped for a non-positive TTL, so
+// that TTL's own check reports the real problem.
+func heartbeatIntervalError(scope string, intervalSeconds, leaseTTLSeconds int) error {
+	switch {
+	case intervalSeconds <= 0:
+		return fmt.Errorf("%w: %sHEARTBEAT_INTERVAL_SECONDS must be greater than 0 (got %d)",
+			ErrInvalidDependency, scope, intervalSeconds)
+	case leaseTTLSeconds > 0 && intervalSeconds > (leaseTTLSeconds-1)/2:
+		return fmt.Errorf("%w: %sHEARTBEAT_INTERVAL_SECONDS must be less than LEASE_TTL_SECONDS / 2 (got %d and %d)",
+			ErrInvalidDependency, scope, intervalSeconds, leaseTTLSeconds)
+	default:
+		return nil
+	}
+}
+
+// heartbeatInterval converts seconds to a Duration, saturating at math.MaxInt64: an overflow would
+// wrap negative and make time.NewTicker panic. Callers have already rejected non-positive values.
+func heartbeatInterval(seconds int) time.Duration {
+	if int64(seconds) > math.MaxInt64/int64(time.Second) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// ignoreClaimedTask is the production downstream step until Task execution exists, and returns at
+// once. The heartbeat therefore stops before its first renewal, and the claimed Task's Lease lapses.
+func ignoreClaimedTask(context.Context, claimedTask) {}
+
+// holdClaimedTask renews task's Lease while handleClaimedTask runs, then stops the heartbeat and
+// waits for it, so no heartbeat outlives the attempt. The heartbeat-derived context is a child of
+// the attempt's context, never the root (O-2): SIGTERM leaves renewals running during the drain,
+// and only the drain bound cancels them. If the heartbeat ends the context, its cause is
+// errLeaseLost or errHeartbeatFailed; a step return or drain timeout carries neither.
+func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) {
+	heartbeatCtx, cancel := context.WithCancelCause(attemptCtx)
+	defer cancel(nil)
+	hb := heartbeat{
+		lease:           lease{taskID: task.id, token: task.leaseToken, workerIdentity: d.workerIdentity},
+		leaseTTLSeconds: d.cfg.LeaseTTLSeconds,
+		interval:        heartbeatInterval(d.cfg.HeartbeatIntervalSeconds),
+		cancel:          cancel,
+	}
+	heartbeatDone := d.startGoroutine(heartbeatCtx, func(ctx context.Context) { d.runHeartbeat(ctx, hb) })
+	d.handleClaimedTask(heartbeatCtx, task)
+	cancel(nil)
+	<-heartbeatDone
+}
+
+// runHeartbeat renews hb's Lease once per interval, the first one interval after it starts. Missed
+// ticks don't pile up: the ticker buffers at most one, so a slow renewal leaves at most one due. The
+// first Lease loss or failure ends it without retry and cancels ctx with the matching cause. If ctx
+// ends first it returns at once and ignores any renewal in flight, so a cancelled renewal is never
+// reported as a failure.
+func (d *Daemon) runHeartbeat(ctx context.Context, hb heartbeat) {
+	ticker := d.newHeartbeatTicker(hb.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C():
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		renewed, err := d.renewWithinBound(ctx, hb)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			d.endHeartbeat(ctx, hb, fmt.Errorf("%w: %w", errHeartbeatFailed, err), err)
+			return
+		}
+		if !renewed {
+			d.endHeartbeat(ctx, hb, errLeaseLost, nil)
+			return
+		}
+	}
+}
+
+// renewWithinBound runs one renewal on the Heartbeat pool, bounded by the heartbeat interval. The
+// bound covers waiting for a pool connection as well as the statement, so a renewal never overlaps
+// the next one; overrunning it counts as a failure.
+func (d *Daemon) renewWithinBound(ctx context.Context, hb heartbeat) (bool, error) {
+	renewalCtx, release := d.withRenewalBound(ctx, hb.interval)
+	defer release()
+	return renewLease(renewalCtx, d.pools.Heartbeat, hb.lease, hb.leaseTTLSeconds)
+}
+
+// endHeartbeat cancels the heartbeat-derived context with cause and logs one warning, but only if
+// cause is the one recorded: when the step's return or a parent cancellation got there first,
+// nothing is logged, so the log always agrees with context.Cause. The check is by identity, not
+// errors.Is, because only the exact value proves this call won. The warning is "worker lease lost"
+// when renewErr is nil, otherwise "worker heartbeat failed" with renewErr redacted (not cause,
+// which repeats the prefix). The Lease token is never logged.
+func (d *Daemon) endHeartbeat(ctx context.Context, hb heartbeat, cause, renewErr error) {
+	hb.cancel(cause)
+	if any(context.Cause(ctx)) != any(cause) {
+		return
+	}
+	if renewErr == nil {
+		d.logger.WarnContext(ctx, "worker lease lost", slog.String("task_id", hb.lease.taskID))
+		return
+	}
+	d.logger.WarnContext(ctx, "worker heartbeat failed",
+		slog.String("task_id", hb.lease.taskID),
+		slog.String("error", d.redactError(renewErr)))
+}
