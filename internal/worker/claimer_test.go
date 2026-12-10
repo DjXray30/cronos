@@ -78,7 +78,7 @@ var (
 	errRollback    = errors.New("fake: rollback failed")
 	errNoHostName  = errors.New("fake: no host name")
 	outcomeErrors  = []error{errStatement, errNext, errBegin, errCommit, errRollback}
-	outcomeRowData = []driver.Value{"6f1c1a52-6a7f-4d3e-9a61-0a5f3b1c2d4e", []byte(`{"k":1}`), "0b7d5e2c-3f41-4a8b-b9c0-1d2e3f4a5b6c"}
+	outcomeRowData = []driver.Value{"6f1c1a52-6a7f-4d3e-9a61-0a5f3b1c2d4e", []byte(`{"k":1}`), "0b7d5e2c-3f41-4a8b-b9c0-1d2e3f4a5b6c", int64(1), "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c"}
 )
 
 // outcomeCase is one TestClaimTask_Outcomes case. A case with wantErrIs or wantText expects a failure.
@@ -127,7 +127,7 @@ func TestClaimTask_Outcomes(t *testing.T) {
 			name: "scan conversion error",
 			setup: func(c *claimFakeConnector) {
 				c.respond = func(int) claimResponse {
-					return claimResponse{row: []driver.Value{nil, []byte(`{}`), "0b7d5e2c-3f41-4a8b-b9c0-1d2e3f4a5b6c"}}
+					return claimResponse{row: []driver.Value{nil, []byte(`{}`), "0b7d5e2c-3f41-4a8b-b9c0-1d2e3f4a5b6c", int64(1), "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c"}}
 				}
 			},
 			begins: 1, rollbacks: 1, wantText: []string{"worker: claim: statement:"}, wantNoSentinel: true,
@@ -186,6 +186,9 @@ func assertClaimSuccess(t *testing.T, wantClaimed bool, task claimedTask, claime
 	want := outcomeRowData
 	if task.id != want[0] || string(task.payload) != string(want[1].([]byte)) || task.leaseToken != want[2] { //nolint:forcetypeassert // fixed test data
 		t.Errorf("task = {%q %q %q}, want the returned row", task.id, task.payload, task.leaseToken)
+	}
+	if int64(task.attemptCount) != want[3].(int64) || task.workflowID != want[4] { //nolint:forcetypeassert // fixed test data
+		t.Errorf("task attempt count and Workflow = {%d %q}, want the returned row", task.attemptCount, task.workflowID)
 	}
 }
 
@@ -258,7 +261,7 @@ func TestClaimTask_ParametersAndFreshLeaseTokens(t *testing.T) {
 		echo.respond = func(int) claimResponse {
 			stmts := echo.recorded()
 			bound, _ = stmts[len(stmts)-1].args[1].(string)
-			return claimResponse{row: []driver.Value{"6f1c1a52-6a7f-4d3e-9a61-0a5f3b1c2d4e", []byte(`{}`), bound}}
+			return claimResponse{row: []driver.Value{"6f1c1a52-6a7f-4d3e-9a61-0a5f3b1c2d4e", []byte(`{}`), bound, int64(1), "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c"}}
 		}
 		task, claimed, err := claimTask(t.Context(), newClaimFakeDB(t, echo), testWorkerIdentity, 30)
 		if err != nil || !claimed {

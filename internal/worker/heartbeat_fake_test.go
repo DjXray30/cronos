@@ -155,7 +155,7 @@ func (r renewalResult) RowsAffected() (int64, error) { return r.rowsAffected, r.
 func openHeartbeatFakePools() (pools *db.Pools, mainConn *claimFakeConnector, heartbeatConn *renewalFakeConnector, closePools func()) {
 	mainConn, heartbeatConn = newClaimFakeConnector(), newRenewalFakeConnector()
 	mainConn.respond = func(int) claimResponse {
-		return claimResponse{row: []driver.Value{"task-1", []byte(`{"k":"v"}`), "lease-token-1"}}
+		return claimResponse{row: []driver.Value{"task-1", []byte(`{"k":"v"}`), "lease-token-1", int64(1), "workflow-1"}}
 	}
 	pools = &db.Pools{Main: sql.OpenDB(mainConn), Heartbeat: sql.OpenDB(heartbeatConn)}
 	closePools = func() {

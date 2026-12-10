@@ -254,6 +254,9 @@ func TestClaimIntegration_ClaimedRowAndResult(t *testing.T) {
 	if after.state != "Claimed" || after.workerID.String != identity || after.leaseToken.String != task.leaseToken || after.attemptCount != 3 {
 		t.Errorf("row after claim = %+v, want Claimed by %q with the returned token and attempt_count 3", after, identity)
 	}
+	if task.attemptCount != 3 || task.workflowID != wf {
+		t.Errorf("returned attempt count and Workflow = {%d %s}, want {3 %s}", task.attemptCount, task.workflowID, wf)
+	}
 	if remaining <= 29 || remaining > 30 {
 		t.Errorf("expires_at - NOW() = %.3f s, want within (29, 30]", remaining)
 	}

@@ -118,7 +118,7 @@ SET state = 'Claimed',
     expires_at = NOW() + ($3 * INTERVAL '1 second'),
     attempt_count = attempt_count + 1
 WHERE id = (SELECT id FROM selected_task)
-RETURNING id, payload, lease_token;
+RETURNING id, payload, lease_token, attempt_count, workflow_id;
 
 COMMIT;
 ```
@@ -305,3 +305,5 @@ To maximize fault-recovery signal and resilience when Workers execute outgoing w
 1. **Context-Aware Timeouts:** Every request is wrapped in the heartbeat-derived `context.Context`, ensuring that if a Lease is lost, the outgoing HTTP request is immediately cancelled.
 2. **Jittered Exponential Backoff:** Network failures or HTTP 5xx responses trigger immediate localized retries with jittered exponential backoff before bubbling the error up to the Database-level retry mechanism.
 3. **Idempotency Header Injection:** A deterministic `Idempotency-Key` header (combining `task_id` and `attempt_count`) is automatically injected into all outgoing webhooks to force downstream receiver deduplication, protecting against double-execution if a GC-paused Worker completes a request after its lease expires.
+
+**Limits (S-17).** One execution sends at most 4 tries. The nominal waits before the retries are 1 s, 2 s and 4 s, each drawn uniformly from [nominal/2, nominal]. Each try has a 30 s timeout. Response bodies are kept up to 262,144 bytes and flagged when truncated. Redirects are not followed, and 3xx, 4xx and out-of-range statuses are not retried.

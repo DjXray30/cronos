@@ -133,7 +133,7 @@ func awaitClaimOutcome(t *testing.T, logs *logStore, outcome claimOutcome) {
 	})
 }
 
-var wiringClaimedTask = claimedTask{id: "task-1", payload: []byte(`{"k":"v"}`), leaseToken: "lease-token-1"}
+var wiringClaimedTask = claimedTask{id: "task-1", payload: []byte(`{"k":"v"}`), leaseToken: "lease-token-1", attemptCount: 1, workflowID: "workflow-1"}
 
 func TestHeartbeatWiring_ClaimedTaskStartsOneHeartbeat(t *testing.T) {
 	h := newWiringHarness(t)
@@ -218,7 +218,7 @@ func TestHeartbeatWiring_AttemptWaitsForHeartbeat(t *testing.T) {
 
 func TestHeartbeatWiring_ProductionStepNeverRenews(t *testing.T) {
 	h := newWiringHarness(t)
-	h.td.d.handleClaimedTask = New().handleClaimedTask // the production step, as New wires it
+	h.td.d.handleClaimedTask = h.td.d.executeClaimedTask // the production step, as New wires it
 	attemptReturned := h.wrapAttempt()
 	cancel, result := h.start(t)
 	<-attemptReturned
@@ -231,6 +231,23 @@ func TestHeartbeatWiring_ProductionStepNeverRenews(t *testing.T) {
 	}
 	if n := h.heartbeatWarnings(); n != 0 {
 		t.Errorf("%d heartbeat warnings, want 0", n)
+	}
+	var executions []recordedEntry
+	for _, e := range h.td.logs.snapshot() {
+		if e.msg == msgTaskExecutionFailed {
+			executions = append(executions, e)
+		}
+	}
+	if len(executions) != 1 || executions[0].level != slog.LevelWarn ||
+		executions[0].attrs["outcome"] != any("permanent_failure") || executions[0].attrs["tries"] != any(int64(0)) {
+		t.Errorf("execution entries = %+v, want one WARN with outcome permanent_failure and tries 0", executions)
+	}
+	for _, e := range executions {
+		for _, v := range e.attrs {
+			if s := fmt.Sprint(v); strings.Contains(s, `{"k":"v"}`) || strings.Contains(s, `"k"`) {
+				t.Errorf("execution entry attribute %q contains payload text", s)
+			}
+		}
 	}
 	stopAndRequireNil(t, cancel, result)
 	h.assertPoolDiscipline(t)
@@ -470,9 +487,9 @@ func TestHeartbeatWiring_LogEntries(t *testing.T) {
 		msg   string
 		attrs map[string]any
 	}{
-		{"lease lost", renewalResponse{rowsAffected: 0}, msgLeaseLost, map[string]any{"task_id": "task-1"}},
+		{"lease lost", renewalResponse{rowsAffected: 0}, msgLeaseLost, map[string]any{"task_id": "task-1", "workflow_id": "workflow-1"}},
 		{"failure", renewalResponse{err: errFakeRenewal}, msgHeartbeatFailed, map[string]any{
-			"task_id": "task-1", "error": "worker: renewal: statement: fake: renewal statement failed",
+			"task_id": "task-1", "workflow_id": "workflow-1", "error": "worker: renewal: statement: fake: renewal statement failed",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -529,7 +546,7 @@ func TestHeartbeatWiring_LogsNeverRevealSecrets(t *testing.T) {
 	h := newWiringHarness(t)
 	h.td.d.cfg.DatabaseURL = secretURL
 	h.mainConn.respond = func(int) claimResponse {
-		return claimResponse{row: []driver.Value{"task-1", []byte(`{"secret":"` + payloadMarker + `"}`), leaseTokenMark}}
+		return claimResponse{row: []driver.Value{"task-1", []byte(`{"secret":"` + payloadMarker + `"}`), leaseTokenMark, int64(1), "workflow-1"}}
 	}
 	answerRenewal(h.heartbeatConn, 1, renewalResponse{
 		err: fmt.Errorf("%w: dial %s (password %s, escaped %s)", errFakeRenewal, secretURL, rawPassword, escapedPasswd),
@@ -667,7 +684,7 @@ func TestHeartbeatWiring_AttemptRejectsInvalidInterval(t *testing.T) {
 
 	t.Run("huge interval", func(t *testing.T) {
 		f := newFixture(t, 1<<40, math.MaxInt)
-		f.d.handleClaimedTask = ignoreClaimedTask
+		f.d.handleClaimedTask = func(context.Context, claimedTask) {}
 		f.d.attemptClaim(context.Background(), triggerSweep)
 		awaitClaimOutcome(t, f.logs, claimOutcomeClaimed)
 		if n := f.tickers.created.Load(); n != 1 {

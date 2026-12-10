@@ -168,8 +168,10 @@ type claimFakeRows struct {
 	done    bool
 }
 
-func (*claimFakeRows) Columns() []string { return []string{"id", "payload", "lease_token"} }
-func (*claimFakeRows) Close() error      { return nil }
+func (*claimFakeRows) Columns() []string {
+	return []string{"id", "payload", "lease_token", "attempt_count", "workflow_id"}
+}
+func (*claimFakeRows) Close() error { return nil }
 
 func (r *claimFakeRows) Next(dest []driver.Value) error {
 	if r.done || r.row == nil {

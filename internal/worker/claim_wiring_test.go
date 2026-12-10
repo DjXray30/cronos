@@ -107,7 +107,7 @@ func TestClaimAttempt_LogEntriesPerOutcome(t *testing.T) {
 		respond func(int) claimResponse
 	}{
 		{claimOutcomeClaimed, func(int) claimResponse {
-			return claimResponse{row: []driver.Value{testClaimTaskID, []byte(`{}`), "0b7d5e2c-3f41-4a8b-b9c0-1d2e3f4a5b6c"}}
+			return claimResponse{row: []driver.Value{testClaimTaskID, []byte(`{}`), "0b7d5e2c-3f41-4a8b-b9c0-1d2e3f4a5b6c", int64(1), "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c"}}
 		}},
 		{claimOutcomeNone, nil},
 		{claimOutcomeFailed, func(int) claimResponse { return claimResponse{err: errFakeClaim} }},
@@ -121,7 +121,7 @@ func TestClaimAttempt_LogEntriesPerOutcome(t *testing.T) {
 
 				entries := logs.snapshot()
 				wantEntries := 1
-				if tc.outcome == claimOutcomeFailed {
+				if tc.outcome == claimOutcomeFailed || tc.outcome == claimOutcomeClaimed {
 					wantEntries = 2
 				}
 				if len(entries) != wantEntries {
@@ -136,6 +136,10 @@ func TestClaimAttempt_LogEntriesPerOutcome(t *testing.T) {
 					}
 				}
 				e := entries[len(entries)-1]
+				if tc.outcome == claimOutcomeClaimed {
+					e = entries[0]
+					assertNoOpExecutionEntry(t, entries[1], testClaimTaskID, "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c")
+				}
 				wantAttrs := map[string]any{"source": string(source), "outcome": string(tc.outcome)}
 				if tc.outcome == claimOutcomeClaimed {
 					wantAttrs["task_id"] = testClaimTaskID
@@ -344,7 +348,7 @@ func TestClaimAttempt_LogsNeverRevealSecrets(t *testing.T) {
 		const token = "9e8d7c6b-5a49-4382-a716-151413121110"
 		d, mainConn, _, logs := newInitClaimDaemon(t)
 		mainConn.respond = func(int) claimResponse {
-			return claimResponse{row: []driver.Value{testClaimTaskID, []byte(payload), token}}
+			return claimResponse{row: []driver.Value{testClaimTaskID, []byte(payload), token, int64(1), "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c"}}
 		}
 		d.attemptClaim(context.Background(), triggerWake)
 		waitForClaimOutcome(t, logs, claimOutcomeClaimed, 1)

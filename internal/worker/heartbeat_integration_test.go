@@ -171,7 +171,8 @@ func TestHeartbeatIntegration_DaemonRenewsAndDetectsLeaseLoss(t *testing.T) {
 	f.d.handleClaimedTask = step.step
 	f.d.wake = make(chan struct{}) // S-13 off switch: the sweep is the only trigger.
 	ctx := t.Context()
-	id := seedTask(ctx, t, f.sqlDB, seedWorkflow(ctx, t, f.sqlDB), eligibleSeed(time.Minute))
+	wf := seedWorkflow(ctx, t, f.sqlDB)
+	id := seedTask(ctx, t, f.sqlDB, wf, eligibleSeed(time.Minute))
 	stop := f.start(t)
 	// Registered after start's own cleanup, so it runs first: a failure before the step exits
 	// releases it, and stop's drain cannot wait on a blocked step forever.
@@ -214,7 +215,7 @@ func TestHeartbeatIntegration_DaemonRenewsAndDetectsLeaseLoss(t *testing.T) {
 			entries = append(entries, e)
 		}
 	}
-	if len(entries) != 1 || entries[0].attrs["task_id"] != any(id) {
-		t.Errorf("%q entries = %+v, want one with task_id=%s", msgLeaseLost, entries, id)
+	if len(entries) != 1 || entries[0].attrs["task_id"] != any(id) || entries[0].attrs["workflow_id"] != any(wf) {
+		t.Errorf("%q entries = %+v, want one with task_id=%s and workflow_id=%s", msgLeaseLost, entries, id, wf)
 	}
 }

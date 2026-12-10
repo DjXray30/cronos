@@ -1,9 +1,9 @@
-// Package worker implements the Worker Daemon. A Daemon runs Init, Run and Shutdown once and cannot
-// be restarted. During Run, task_eligible notifications and fallback sweep ticks trigger the same
-// claim attempt; attempts never overlap, and each claims at most one Eligible Task on the Main pool.
-// A stop request beats pending events, and an attempt still running gets SHUTDOWN_TIMEOUT_SECONDS
-// to finish before its context is cancelled. While a claimed Task's downstream step runs, its Lease
-// is renewed on the Heartbeat pool; for now that step returns at once.
+// Package worker implements the Worker Daemon. A Daemon goes through Init, Run and Shutdown once
+// each and cannot be restarted. During Run, a task_eligible notification or a fallback sweep tick
+// starts a claim attempt; attempts never overlap, and each claims at most one Eligible Task on the
+// Main pool. The claimed Task's webhook is executed while its Lease is renewed on the Heartbeat
+// pool, and the result is logged but not yet committed. A stop request wins over pending events,
+// and a running attempt gets SHUTDOWN_TIMEOUT_SECONDS to finish before its context is cancelled.
 package worker
 
 import (
@@ -151,11 +151,15 @@ type Daemon struct {
 	// context.WithTimeout; tests replace it to expire the bound without waiting. The renewal always
 	// calls the returned CancelFunc before returning.
 	withRenewalBound func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
-	// handleClaimedTask is the downstream step for a claimed Task. It runs under the heartbeat-derived
-	// context, which is cancelled if the Lease is lost, a renewal fails or the drain bound expires,
-	// so it must stop when that context ends. Its return ends the heartbeat. New sets it to the
-	// no-op ignoreClaimedTask.
+	// handleClaimedTask runs a claimed Task while the heartbeat holds its Lease; New sets it to
+	// executeClaimedTask. ctx is the heartbeat-derived context, cancelled when the Lease is lost, a
+	// renewal fails or the drain bound expires, and the step must stop promptly when it ends. The
+	// heartbeat stops when this returns.
 	handleClaimedTask func(ctx context.Context, task claimedTask)
+	// webhooks is the sender executeClaimedTask uses. New gives it production behaviour; tests replace
+	// its transport, retry-wait timer, jitter source and per-try timeout before Run, so executions
+	// need no network and no wall-clock waits.
+	webhooks webhookSender
 
 	// listener feeds wake from task_eligible notifications. Run starts it only while wake is still
 	// the listener's channel, so a test that replaces wake disables it. Tests replace its seams, not
@@ -165,12 +169,12 @@ type Daemon struct {
 	liveGoroutines atomic.Int32
 }
 
-// New returns an Uninitialized Daemon with production defaults for every test seam: the pgx
-// listener sharing the wake channel (math/rand reconnect jitter), real sweep and heartbeat tickers
-// and drain timer, context.WithTimeout as the renewal bound, attemptClaim behind both the wake and
-// sweep handlers, and the no-op ignoreClaimedTask as the downstream step. The Worker identity is
-// the host name plus random text. New reads the host name but does no Datastore or network I/O;
-// Init supplies dependencies and Run connects.
+// New returns an Uninitialized Daemon whose test seams all have production defaults: the pgx
+// listener feeding the wake channel, real sweep and heartbeat tickers and drain timer,
+// context.WithTimeout as the renewal bound, claimOneTask as attemptClaim for both wakes and sweeps,
+// and executeClaimedTask, using the production webhook sender, as the downstream step. The Worker
+// identity is the host name plus random text. New reads the host name but does no other I/O; Init
+// supplies dependencies and Run connects.
 func New() *Daemon {
 	wakeSignals := make(chan struct{}, 1)
 	d := &Daemon{
@@ -183,7 +187,7 @@ func New() *Daemon {
 
 		newHeartbeatTicker: newStdTicker,
 		withRenewalBound:   context.WithTimeout,
-		handleClaimedTask:  ignoreClaimedTask,
+		webhooks:           newWebhookSender(),
 
 		listener: &listener{
 			wake:          wakeSignals,
@@ -198,6 +202,7 @@ func New() *Daemon {
 	d.onWake = d.claimOnWake
 	d.onSweep = d.claimOnSweep
 	d.attemptClaim = d.claimOneTask
+	d.handleClaimedTask = d.executeClaimedTask
 	return d
 }
 
@@ -222,11 +227,11 @@ const (
 )
 
 // claimOneTask is the production attemptClaim. It claims at most one Task on the Main pool, logs
-// the attempt, and for a claimed Task runs holdClaimedTask, which renews the Lease on the Heartbeat
-// pool while the downstream step runs. It never retries, executes, commits or releases the Task.
+// the attempt and, for a claimed Task, executes it through holdClaimedTask, which renews the Lease
+// on the Heartbeat pool meanwhile. It never retries, commits or releases the Task.
 // This and any replacement must:
 //   - return promptly once ctx is cancelled, because Run waits for the attempt (O-1);
-//   - parent any heartbeat or Task context on ctx, never the root context (O-2);
+//   - derive any heartbeat or Task context from ctx, never the root context (O-2);
 //   - start goroutines only through startGoroutine (O-3);
 //   - write exactly one debug entry per attempt, with a source attribute (O-5);
 //   - treat wakes and sweeps the same.
@@ -304,6 +309,40 @@ func (d *Daemon) logClaimAttempt(ctx context.Context, source triggerSource, outc
 		attrs = append(attrs, slog.String("task_id", taskID))
 	}
 	d.logger.DebugContext(ctx, "worker claim attempt", attrs...)
+}
+
+// executeClaimedTask is the production downstream step: it executes task's webhook under ctx, the
+// heartbeat-derived context, and logs the result. Nothing is written to the Datastore, so the Task
+// stays Claimed until its Lease lapses.
+func (d *Daemon) executeClaimedTask(ctx context.Context, task claimedTask) {
+	d.logExecution(ctx, task, d.webhooks.execute(ctx, task, d.redactError))
+}
+
+// logExecution writes the single entry for one execution: debug "worker task executed" for Success
+// and Cancelled, warn "worker task execution failed" for either Failure. status_code is added only
+// when the result has one, and error, redacted, only when it has a reason. Of the Task it logs only
+// the id, Workflow id and attempt count; the URL, headers, bodies, payload and Lease token are
+// never logged.
+func (d *Daemon) logExecution(ctx context.Context, task claimedTask, result executionResult) {
+	attrs := []any{
+		slog.String("task_id", task.id),
+		slog.String("workflow_id", task.workflowID),
+		slog.Int("attempt_count", task.attemptCount),
+		slog.String("outcome", string(result.outcome)),
+		slog.Int("tries", result.tries),
+	}
+	if result.statusCode != 0 {
+		attrs = append(attrs, slog.Int("status_code", result.statusCode))
+	}
+	if result.reason != nil {
+		attrs = append(attrs, slog.String("error", d.redactError(result.reason)))
+	}
+	switch result.outcome {
+	case executionPermanentFailure, executionTransientFailure:
+		d.logger.WarnContext(ctx, "worker task execution failed", attrs...)
+	default:
+		d.logger.DebugContext(ctx, "worker task executed", attrs...)
+	}
 }
 
 // redactError returns err's text with DATABASE_URL and every form of its password masked, using

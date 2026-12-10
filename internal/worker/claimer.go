@@ -34,7 +34,7 @@ SET state = 'Claimed',
     expires_at = NOW() + ($3 * INTERVAL '1 second'),
     attempt_count = attempt_count + 1
 WHERE id = (SELECT id FROM selected_task)
-RETURNING id, payload, lease_token`
+RETURNING id, payload, lease_token, attempt_count, workflow_id`
 
 // maxWorkerIdentityLength is the tasks.worker_id VARCHAR(255) limit. PostgreSQL counts it in
 // characters, not bytes, so identities are measured in runes.
@@ -50,12 +50,16 @@ type claimDatastore interface {
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
-// claimedTask is a Task this Worker now owns: its id, payload as stored, and Lease token. Only id
-// may be logged; payload and leaseToken must never be.
+// claimedTask is a Task this Worker has just claimed and now holds a Lease on. attemptCount already
+// includes this claim's increment, so it is at least 1. payload (which may carry webhook
+// credentials) and leaseToken are secret: never log them or put them in an error. The other fields
+// may be logged.
 type claimedTask struct {
-	id         string
-	payload    json.RawMessage
-	leaseToken string
+	id           string
+	payload      json.RawMessage
+	leaseToken   string
+	attemptCount int
+	workflowID   string
 }
 
 // claimTask makes one claim attempt in its own transaction on ds, holding only claimStatement. It
@@ -90,7 +94,7 @@ func claimTask(ctx context.Context, ds claimDatastore, workerIdentity string, le
 	var task claimedTask
 	claimed := true
 	scanErr := tx.QueryRowContext(ctx, claimStatement, workerIdentity, leaseToken, leaseTTLSeconds).
-		Scan(&task.id, &task.payload, &task.leaseToken)
+		Scan(&task.id, &task.payload, &task.leaseToken, &task.attemptCount, &task.workflowID)
 	switch {
 	case errors.Is(scanErr, sql.ErrNoRows):
 		claimed = false

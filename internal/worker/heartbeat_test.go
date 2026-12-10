@@ -240,7 +240,7 @@ func TestRenewLease_ContextAlreadyDone(t *testing.T) {
 // heartbeat tickers, fake renewal bounds and a stepRecorder.
 // ---------------------------------------------------------------------------
 
-var testHeldTask = claimedTask{id: "task-1", payload: []byte(`{"k":"v"}`), leaseToken: testLeaseToken}
+var testHeldTask = claimedTask{id: "task-1", payload: []byte(`{"k":"v"}`), leaseToken: testLeaseToken, attemptCount: 1, workflowID: "workflow-1"}
 
 type heartbeatHarness struct {
 	d             *Daemon
@@ -458,8 +458,9 @@ func TestHeartbeat_LeaseLostCancelsWithCause(t *testing.T) {
 	if !h.step.cancelled.Load() {
 		t.Error("step context was not cancelled")
 	}
-	if entry.level != slog.LevelWarn || len(entry.attrs) != 1 || entry.attrs["task_id"] != any("task-1") {
-		t.Errorf("entry = %+v, want WARN with only task_id=task-1", entry)
+	if entry.level != slog.LevelWarn || len(entry.attrs) != 2 || entry.attrs["task_id"] != any("task-1") ||
+		entry.attrs["workflow_id"] != any("workflow-1") {
+		t.Errorf("entry = %+v, want WARN with only task_id=task-1 and workflow_id=workflow-1", entry)
 	}
 	if n, m := h.logs.countMessage(msgLeaseLost), h.logs.countMessage(msgHeartbeatFailed); n != 1 || m != 0 {
 		t.Errorf("lease-lost warnings %d, heartbeat-failed warnings %d; want 1 and 0", n, m)
@@ -506,9 +507,9 @@ func TestHeartbeat_FailureCancelsWithCause(t *testing.T) {
 			if !errors.Is(cause, errHeartbeatFailed) || !errors.Is(cause, tc.wantIs) || errors.Is(cause, errLeaseLost) {
 				t.Errorf("cause = %v, want errHeartbeatFailed and %v, not errLeaseLost", cause, tc.wantIs)
 			}
-			if entry.level != slog.LevelWarn || len(entry.attrs) != 2 || entry.attrs["task_id"] != any("task-1") ||
-				entry.attrs["error"] != any(tc.wantError) {
-				t.Errorf("entry = %+v, want WARN task_id=task-1 error=%q", entry, tc.wantError)
+			if entry.level != slog.LevelWarn || len(entry.attrs) != 3 || entry.attrs["task_id"] != any("task-1") ||
+				entry.attrs["workflow_id"] != any("workflow-1") || entry.attrs["error"] != any(tc.wantError) {
+				t.Errorf("entry = %+v, want WARN task_id=task-1 workflow_id=workflow-1 error=%q", entry, tc.wantError)
 			}
 			if n, m := h.logs.countMessage(msgHeartbeatFailed), h.logs.countMessage(msgLeaseLost); n != 1 || m != 0 {
 				t.Errorf("heartbeat-failed warnings %d, lease-lost warnings %d; want 1 and 0", n, m)

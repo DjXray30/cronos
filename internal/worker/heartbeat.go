@@ -60,6 +60,9 @@ type heartbeat struct {
 	leaseTTLSeconds int
 	interval        time.Duration
 	cancel          context.CancelCauseFunc
+	// workflowID only tags the heartbeat warnings for correlation. It sits outside lease because a
+	// renewal doesn't match on it.
+	workflowID string
 }
 
 // renewLease runs one Lease Renewal on ds, a single statement outside any transaction. It returns
@@ -148,10 +151,6 @@ func heartbeatInterval(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-// ignoreClaimedTask is the production downstream step until Task execution exists, and returns at
-// once. The heartbeat therefore stops before its first renewal, and the claimed Task's Lease lapses.
-func ignoreClaimedTask(context.Context, claimedTask) {}
-
 // holdClaimedTask renews task's Lease while handleClaimedTask runs, then stops the heartbeat and
 // waits for it, so no heartbeat outlives the attempt. The heartbeat-derived context is a child of
 // the attempt's context, never the root (O-2): SIGTERM leaves renewals running during the drain,
@@ -165,6 +164,7 @@ func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) {
 		leaseTTLSeconds: d.cfg.LeaseTTLSeconds,
 		interval:        heartbeatInterval(d.cfg.HeartbeatIntervalSeconds),
 		cancel:          cancel,
+		workflowID:      task.workflowID,
 	}
 	heartbeatDone := d.startGoroutine(heartbeatCtx, func(ctx context.Context) { d.runHeartbeat(ctx, hb) })
 	d.handleClaimedTask(heartbeatCtx, task)
@@ -225,10 +225,13 @@ func (d *Daemon) endHeartbeat(ctx context.Context, hb heartbeat, cause, renewErr
 		return
 	}
 	if renewErr == nil {
-		d.logger.WarnContext(ctx, "worker lease lost", slog.String("task_id", hb.lease.taskID))
+		d.logger.WarnContext(ctx, "worker lease lost",
+			slog.String("task_id", hb.lease.taskID),
+			slog.String("workflow_id", hb.workflowID))
 		return
 	}
 	d.logger.WarnContext(ctx, "worker heartbeat failed",
 		slog.String("task_id", hb.lease.taskID),
+		slog.String("workflow_id", hb.workflowID),
 		slog.String("error", d.redactError(renewErr)))
 }
