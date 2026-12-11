@@ -324,6 +324,7 @@ func newUninitTestDaemon(t *testing.T) *testDaemon {
 	td.d.newDrainTimer = td.drain.factory()
 	td.d.onWake = td.rec.wakeHandler()
 	td.d.onSweep = td.rec.sweepHandler()
+	td.d.newBackoffScanTicker = nil
 	return td
 }
 

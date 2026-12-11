@@ -1,12 +1,14 @@
 // Package worker implements the Worker Daemon, which claims, executes and commits Tasks one at a
 // time. A Daemon goes through Init, Run and Shutdown once each and cannot be restarted.
 //
-// During Run, a task_eligible notification or a fallback sweep tick starts a claim attempt;
+// During Run, a task_eligible notification or a fallback sweep tick starts a claim attempt, and
 // attempts never overlap. Each claims at most one Eligible Task on the Main pool and executes its
-// webhook while renewing the Lease on the Heartbeat pool. After the heartbeat stops, the result is
-// committed on the Heartbeat pool, only if the Lease is still this Worker's by the Datastore's
-// clock. A stop request wins over pending events, and a running attempt gets
-// SHUTDOWN_TIMEOUT_SECONDS to finish before its context is cancelled.
+// webhook while renewing the Lease on the Heartbeat pool. Once the heartbeat stops, the result is
+// committed on the Heartbeat pool, but only if the Lease is still this Worker's by the Datastore's
+// clock. A stop wins over pending events, and a running attempt gets SHUTDOWN_TIMEOUT_SECONDS before
+// its context is cancelled. Alongside the loop, the BackoffScheduler notifies task_eligible once a
+// second for every Eligible Task whose retry backoff has elapsed, so retries need not wait for a
+// sweep.
 package worker
 
 import (
@@ -173,14 +175,28 @@ type Daemon struct {
 	// the listener; it is nil only if a test sets it so.
 	listener *listener
 
+	// newBackoffScanTicker creates the BackoffScheduler's tick source. New sets a real ticker, which
+	// keeps at most one missed tick; tests replace it to fire ticks by hand, or set it to nil before
+	// Run to disable the scheduler entirely (no goroutine, ticker or scan).
+	newBackoffScanTicker func(time.Duration) timerSource
+	// scanBackoff runs one backoff scan under the already-bounded ctx and returns how many Tasks it
+	// notified. New sets it to scanBackoffOnMainPool; tests replace or wrap it to script, block or
+	// observe scans.
+	scanBackoff func(ctx context.Context) (notified int64, err error)
+	// withBackoffScanBound derives the context one scan runs under. New sets it to
+	// context.WithTimeout; tests replace it to expire the bound on demand. The scheduler calls the
+	// returned CancelFunc before logging every scan, whatever the outcome.
+	withBackoffScanBound func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
+
 	liveGoroutines atomic.Int32
 }
 
 // New returns an Uninitialized Daemon with every test seam at its production default: the pgx
-// listener feeding wake, real tickers and drain timer, context.WithTimeout for the renewal and
-// commit bounds, claimOneTask for both wakes and sweeps, and executeClaimedTask with the real
-// webhook sender. The Worker identity is the host name plus random text. New reads the host name
-// and does no other I/O; Init supplies dependencies and Run connects.
+// listener feeding wake, real tickers and drain timer, context.WithTimeout for the renewal, commit
+// and scan bounds, claimOneTask for wakes and sweeps, executeClaimedTask with the real webhook
+// sender, and the BackoffScheduler enabled on scanBackoffOnMainPool. The Worker identity is the host
+// name plus random text. Reading the host name is New's only I/O; Init supplies dependencies and Run
+// connects.
 func New() *Daemon {
 	wakeSignals := make(chan struct{}, 1)
 	d := &Daemon{
@@ -196,6 +212,9 @@ func New() *Daemon {
 		withCommitBound:    context.WithTimeout,
 		webhooks:           newWebhookSender(),
 
+		newBackoffScanTicker: newStdTicker,
+		withBackoffScanBound: context.WithTimeout,
+
 		listener: &listener{
 			wake:          wakeSignals,
 			connect:       connectPgxListener,
@@ -210,6 +229,7 @@ func New() *Daemon {
 	d.onSweep = d.claimOnSweep
 	d.attemptClaim = d.claimOneTask
 	d.handleClaimedTask = d.executeClaimedTask
+	d.scanBackoff = d.scanBackoffOnMainPool
 	return d
 }
 
@@ -522,15 +542,16 @@ func (d *Daemon) recordedOutcome() error {
 }
 
 // runLoop alternates an idle wait (nextEvent) and a busy wait (awaitHandler) until stop. An idle
-// stop returns nil without creating a drain timer; a busy stop drains. Handlers get a context built
-// on WithoutCancel(rootCtx), so SIGTERM does not cancel them; only the drain bound or runLoop's
-// return does.
+// stop returns nil without creating a drain timer; a busy stop drains. Handlers run on a context
+// built from WithoutCancel(rootCtx), so SIGTERM does not cancel them; only the drain bound or
+// runLoop's return does.
 //
-// The listener starts after "worker loop started" on a child of rootCtx, so root cancellation
-// reaches it directly; a Shutdown reaches it once the loop observes the stop and calls
-// stopListener. On a busy stop it is stopped before the drain, so it closes its connection while
-// the handler runs and its close does not eat into the drain bound. The last-registered defer
-// stops and awaits it, so it has exited before "worker loop stopped" is logged and Run returns.
+// After "worker loop started", the listener and then the BackoffScheduler start, each on its own
+// child of rootCtx, so root cancellation reaches them directly. A Shutdown reaches them when the loop
+// observes the stop: both stop paths cancel both without waiting, so on a busy stop neither eats into
+// the drain bound, and on an idle stop the listener's close does not wait behind a scan in flight.
+// Deferred waits, scheduler first, make sure both have exited (the scheduler's ticker stopped)
+// before "worker loop stopped" is logged and Run returns.
 func (d *Daemon) runLoop(rootCtx context.Context) error {
 	ticker := d.newSweepTicker(d.sweepInterval)
 	defer ticker.Stop()
@@ -544,18 +565,24 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 	listenCtx, stopListener := context.WithCancel(rootCtx)
 	listenerDone := d.startListener(listenCtx)
 	defer func() { stopListener(); <-listenerDone }()
+	schedulerCtx, stopScheduler := context.WithCancel(rootCtx)
+	schedulerDone := d.startBackoffScheduler(schedulerCtx)
+	defer func() { stopScheduler(); <-schedulerDone }()
 
 	sources := eventSources{wake: d.wake, tick: ticker.C()}
 	for {
 		handler, ok := d.nextEvent(rootCtx, &sources)
 		if !ok {
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
+			stopListener()
+			stopScheduler()
 			return nil
 		}
 		handlerDone := d.startGoroutine(handlerCtx, handler)
 		if d.awaitHandler(rootCtx, handlerDone) {
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
 			stopListener()
+			stopScheduler()
 			return d.drain(handlerDone, cancelHandler)
 		}
 	}
@@ -638,11 +665,11 @@ func (d *Daemon) nextEvent(rootCtx context.Context, sources *eventSources) (even
 	}
 }
 
-// startGoroutine runs run on a new goroutine and returns a channel closed when it returns. It
-// starts the event handlers (so the loop can still see the stop while one runs) and the listener.
-// It is the package's only go statement, enforced by TestDaemon_GoroutineCreationSites, so
-// liveGoroutines counts every goroutine; start new ones here. The counter drops before done
-// closes, so it reads 0 once Run has returned.
+// startGoroutine runs run on a new goroutine and returns a channel closed when it returns. It starts
+// the event handlers (so the loop can still see a stop while one runs), the listener and the
+// BackoffScheduler. It must stay the package's only go statement (TestDaemon_GoroutineCreationSites
+// enforces this) so liveGoroutines counts every goroutine; start new ones here. The counter drops
+// before done closes, so it reads 0 once Run has returned.
 func (d *Daemon) startGoroutine(ctx context.Context, run func(context.Context)) <-chan struct{} {
 	done := make(chan struct{})
 	d.liveGoroutines.Add(1)
