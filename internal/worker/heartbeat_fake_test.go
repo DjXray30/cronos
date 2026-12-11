@@ -32,14 +32,36 @@ type renewalResponse struct {
 	hook            func(ctx context.Context)
 }
 
-// renewalFakeConnector is a driver.Connector whose connections answer only renewalStatement.
+// commitResponse is the fake's answer to one commit statement, mirroring renewalResponse: hook
+// runs first with the statement's ctx, then err, then the result.
+type commitResponse struct {
+	rowsAffected    int64
+	err             error
+	rowsAffectedErr error
+	hook            func(ctx context.Context)
+}
+
+// renewalFakeConnector is a driver.Connector whose connections answer renewalStatement and the
+// four commit statements, and whose transactions count begins, commits and rollbacks.
 type renewalFakeConnector struct {
 	mu         sync.Mutex
 	connects   int
 	begins     int
+	commits    int
+	rollbacks  int
 	statements []recordedStatement
-	// respond answers call n (1-based). Nil means one row affected.
+	// respond answers renewal n (1-based, counted across renewalStatement executions only, so
+	// commit statements never shift it). Nil means one row affected.
 	respond func(call int) renewalResponse
+	// renewalCalls counts renewalStatement executions; it numbers respond's calls.
+	renewalCalls int
+	// commitRespond answers commit statement n (1-based, counted across all commit statements).
+	// Nil means one row affected.
+	commitRespond func(call int, query string) commitResponse
+	// commitCalls counts commit statement executions; it numbers commitRespond's calls.
+	commitCalls int
+	// beginErr, commitErr and rollbackErr make BeginTx, Commit and Rollback fail.
+	beginErr, commitErr, rollbackErr error
 	// changed is notified after every recorded statement, so tests can wait without sleeping.
 	changed *broadcast
 }
@@ -48,12 +70,12 @@ func newRenewalFakeConnector() *renewalFakeConnector {
 	return &renewalFakeConnector{changed: newBroadcast()}
 }
 
-type renewalFakeCounts struct{ connects, begins int }
+type renewalFakeCounts struct{ connects, begins, commits, rollbacks int }
 
 func (c *renewalFakeConnector) counts() renewalFakeCounts {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return renewalFakeCounts{c.connects, c.begins}
+	return renewalFakeCounts{connects: c.connects, begins: c.begins, commits: c.commits, rollbacks: c.rollbacks}
 }
 
 func (c *renewalFakeConnector) recorded() []recordedStatement {
@@ -62,11 +84,29 @@ func (c *renewalFakeConnector) recorded() []recordedStatement {
 	return append([]recordedStatement(nil), c.statements...)
 }
 
+// countStatement returns how many recorded statements are query.
+func (c *renewalFakeConnector) countStatement(query string) int {
+	n := 0
+	for _, s := range c.recorded() {
+		if s.query == query {
+			n++
+		}
+	}
+	return n
+}
+
 // setRespond replaces the response function; safe while a heartbeat is running.
 func (c *renewalFakeConnector) setRespond(respond func(call int) renewalResponse) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.respond = respond
+}
+
+// setCommitRespond replaces the commit response function; safe while a Daemon is running.
+func (c *renewalFakeConnector) setCommitRespond(respond func(call int, query string) commitResponse) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.commitRespond = respond
 }
 
 // waitForStatements blocks until at least n statements are recorded.
@@ -102,7 +142,38 @@ func (f *renewalFakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx,
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
 	f.c.begins++
-	return nil, errRenewalFakeMisuse
+	if f.c.beginErr != nil {
+		return nil, f.c.beginErr
+	}
+	return renewalFakeTx{c: f.c}, nil
+}
+
+// renewalFakeTx counts commits and rollbacks; statements inside it reach ExecContext through
+// database/sql, so the recording order shows the whole sequence.
+type renewalFakeTx struct{ c *renewalFakeConnector }
+
+func (tx renewalFakeTx) Commit() error {
+	tx.c.mu.Lock()
+	defer tx.c.mu.Unlock()
+	tx.c.commits++
+	return tx.c.commitErr
+}
+
+func (tx renewalFakeTx) Rollback() error {
+	tx.c.mu.Lock()
+	defer tx.c.mu.Unlock()
+	tx.c.rollbacks++
+	return tx.c.rollbackErr
+}
+
+// isCommitStatement reports whether query is one of the four commit statements.
+func isCommitStatement(query string) bool {
+	switch query {
+	case successCommitStatement, retryCommitStatement, notifyEligibleStatement, terminalCommitStatement:
+		return true
+	default:
+		return false
+	}
 }
 
 func (*renewalFakeConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
@@ -117,17 +188,38 @@ func (f *renewalFakeConn) ExecContext(ctx context.Context, query string, named [
 	}
 	c.mu.Lock()
 	c.statements = append(c.statements, recordedStatement{query: query, args: args})
-	call := len(c.statements)
-	respond := c.respond
+	respond, commitRespond := c.respond, c.commitRespond
+	var renewalCall, commitCall int
+	switch {
+	case isCommitStatement(query):
+		c.commitCalls++
+		commitCall = c.commitCalls
+	case query == renewalStatement:
+		c.renewalCalls++
+		renewalCall = c.renewalCalls
+	}
 	c.mu.Unlock()
 	c.changed.notify()
 
+	if isCommitStatement(query) {
+		resp := commitResponse{rowsAffected: 1}
+		if commitRespond != nil {
+			resp = commitRespond(commitCall, query)
+		}
+		if resp.hook != nil {
+			resp.hook(ctx)
+		}
+		if resp.err != nil {
+			return nil, resp.err
+		}
+		return renewalResult{rowsAffected: resp.rowsAffected, rowsAffectedErr: resp.rowsAffectedErr}, nil
+	}
 	if query != renewalStatement {
 		return nil, errUnexpectedStatement
 	}
 	resp := renewalResponse{rowsAffected: 1}
 	if respond != nil {
-		resp = respond(call)
+		resp = respond(renewalCall)
 	}
 	if resp.hook != nil {
 		resp.hook(ctx)
@@ -305,9 +397,9 @@ func newStepRecorder(blocking bool) *stepRecorder {
 }
 
 // step matches Daemon.handleClaimedTask.
-func (s *stepRecorder) step(ctx context.Context, task claimedTask) {
+func (s *stepRecorder) step(ctx context.Context, task claimedTask) (executionResult, bool) {
 	if s.calls.Add(1) > 1 {
-		return
+		return executionResult{}, false
 	}
 	s.ctxErr = ctx.Err
 	s.ctxCause = func() error { return context.Cause(ctx) }
@@ -322,4 +414,5 @@ func (s *stepRecorder) step(ctx context.Context, task claimedTask) {
 		}
 	}
 	close(s.exited)
+	return executionResult{}, false
 }

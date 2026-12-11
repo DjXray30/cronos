@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -379,7 +380,7 @@ func TestClaimIntegration_CancelledBeforeCommit(t *testing.T) {
 	}()
 
 	poolApp := strings.TrimSuffix(urls.listenerApp, "_listen") + "_pool"
-	pollUntil(t, 5*time.Second, "claim session waiting on the table lock", func(ctx context.Context) bool {
+	pollUntil(t, "claim session waiting on the table lock", func(ctx context.Context) bool {
 		var n int
 		err := sqlDB.QueryRowContext(ctx, `
 			SELECT count(*) FROM pg_stat_activity
@@ -473,24 +474,79 @@ func (f *claimDaemonIntegration) awaitClaimedEntry(t *testing.T) {
 	})
 }
 
-// awaitClaimedBy polls until the Task is Claimed by this Daemon.
-func (f *claimDaemonIntegration) awaitClaimedBy(t *testing.T, id string, bound time.Duration) {
+// installTokenCapture creates, in this test's database only, a trigger that copies every Lease
+// token written to tasks into captured_lease_tokens, so the claim's token can be checked without
+// racing the commit that clears it. The SQL is fixed; nothing is interpolated.
+func installTokenCapture(ctx context.Context, t *testing.T, sqlDB *sql.DB) {
 	t.Helper()
-	pollUntil(t, bound, "Task "+id+" Claimed by the Daemon", func(ctx context.Context) bool {
-		var state string
-		var workerID sql.NullString
-		err := f.sqlDB.QueryRowContext(ctx, "SELECT state, worker_id FROM tasks WHERE id = $1", id).Scan(&state, &workerID)
-		return err == nil && state == "Claimed" && workerID.String == f.d.workerIdentity
-	})
+	for _, stmt := range []string{
+		`CREATE TABLE captured_lease_tokens (task_id uuid NOT NULL, token text NOT NULL)`,
+		`CREATE FUNCTION capture_lease_token() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.lease_token IS NOT NULL THEN INSERT INTO captured_lease_tokens VALUES (NEW.id, NEW.lease_token::text); END IF; RETURN NEW; END $$`,
+		`CREATE TRIGGER capture_lease_token AFTER INSERT OR UPDATE OF lease_token ON tasks FOR EACH ROW EXECUTE FUNCTION capture_lease_token()`,
+	} {
+		if _, err := sqlDB.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("install token capture: %v", err)
+		}
+	}
 }
 
-// assertNoSecretLogged checks that no entry contains the seeded payload or the stored Lease token.
-func (f *claimDaemonIntegration) assertNoSecretLogged(t *testing.T, id, payloadMarker string) {
+// capturedToken returns the one Lease token captured for id.
+func capturedToken(ctx context.Context, t *testing.T, sqlDB *sql.DB, id string) string {
 	t.Helper()
-	token := readTask(t.Context(), t, f.sqlDB, id).leaseToken.String
-	if token == "" {
-		t.Fatal("claimed Task has no Lease token")
+	rows, err := sqlDB.QueryContext(ctx, "SELECT token FROM captured_lease_tokens WHERE task_id = $1", id)
+	if err != nil {
+		t.Fatalf("read captured tokens: %v", err)
 	}
+	defer func() { _ = rows.Close() }()
+	var tokens []string
+	for rows.Next() {
+		var token string
+		if err := rows.Scan(&token); err != nil {
+			t.Fatalf("scan captured token: %v", err)
+		}
+		tokens = append(tokens, token)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read captured tokens: %v", err)
+	}
+	if len(tokens) != 1 || tokens[0] == "" {
+		t.Fatalf("captured %d Lease tokens for the Task, want exactly one non-empty", len(tokens))
+	}
+	return tokens[0]
+}
+
+// awaitCommittedRetry waits, bounded by claimBound, for the commit entry of id with outcome
+// committed and state Eligible (the payload is not a webhook, so the execution is a Permanent
+// Failure at attempt 1), requires a claimed claim-attempt entry for id from source before it, and
+// requires the row the committed retry leaves.
+func (f *claimDaemonIntegration) awaitCommittedRetry(t *testing.T, id string, source triggerSource) {
+	t.Helper()
+	isCommit := func(e recordedEntry) bool {
+		return e.msg == msgTaskCommit && e.attrs["task_id"] == any(id) &&
+			e.attrs["outcome"] == any(string(commitCommitted)) && e.attrs["state"] == any("Eligible")
+	}
+	waitWithin(t, f.logs.changed, claimBound, "committed retry of Task "+id, func() bool {
+		return slices.ContainsFunc(f.logs.snapshot(), isCommit)
+	})
+	entries := f.logs.snapshot()
+	commitAt := slices.IndexFunc(entries, isCommit)
+	claimAt := slices.IndexFunc(entries, func(e recordedEntry) bool {
+		return e.msg == msgClaimAttempt && e.attrs["outcome"] == any(string(claimOutcomeClaimed)) &&
+			e.attrs["task_id"] == any(id) && e.attrs["source"] == any(string(source))
+	})
+	if claimAt < 0 || claimAt > commitAt {
+		t.Fatalf("no %s claim-attempt entry for Task %s before its commit entry", source, id)
+	}
+	row := readTask(t.Context(), t, f.sqlDB, id)
+	if row.state != "Eligible" || row.attemptCount != 1 || row.leaseToken.Valid || row.workerID.Valid ||
+		!row.nextEligibleAt.Valid {
+		t.Fatalf("row %+v, want Eligible at attempt 1 with NULL lease_token and worker_id and next_eligible_at set", row)
+	}
+}
+
+// assertNoSecretLogged checks that no entry contains the seeded payload marker or the Lease token.
+func (f *claimDaemonIntegration) assertNoSecretLogged(t *testing.T, token, payloadMarker string) {
+	t.Helper()
 	for _, e := range f.logs.snapshot() {
 		texts := make([]string, 0, 1+len(e.attrs))
 		texts = append(texts, e.msg)
@@ -509,6 +565,7 @@ const daemonPayloadMarker = "d4em0n-pAyL0aD"
 
 func TestClaimIntegration_DaemonClaimsOnNotification(t *testing.T) {
 	f := newClaimDaemonIntegration(t)
+	installTokenCapture(t.Context(), t, f.sqlDB)
 	stop := f.start(t)
 	f.logs.waitForMessageCountWithin(t, msgEstablished, 1, readinessBound)
 	f.logs.waitForMessageCountWithin(t, msgClaimAttempt, 1, readinessBound)
@@ -542,9 +599,9 @@ func TestClaimIntegration_DaemonClaimsOnNotification(t *testing.T) {
 		t.Fatalf("COMMIT: %v", err)
 	}
 
-	f.awaitClaimedBy(t, id, claimBound)
+	f.awaitCommittedRetry(t, id, triggerWake)
 	f.awaitClaimedEntry(t)
-	f.assertNoSecretLogged(t, id, daemonPayloadMarker)
+	f.assertNoSecretLogged(t, capturedToken(t.Context(), t, f.sqlDB, id), daemonPayloadMarker)
 	stop()
 }
 
@@ -553,12 +610,13 @@ func TestClaimIntegration_DaemonClaimsOnSweepWithoutListener(t *testing.T) {
 	f.d.wake = make(chan struct{}) // S-13 off switch: open, never delivers, no listener.
 	wf := seedWorkflow(t.Context(), t, f.sqlDB)
 	id := seedTask(t.Context(), t, f.sqlDB, wf, taskSeed{state: "Eligible", payload: `{"marker":"` + daemonPayloadMarker + `"}`})
+	installTokenCapture(t.Context(), t, f.sqlDB)
 	stop := f.start(t)
 	f.ticker.fire()
 	f.logs.waitForMessageCountWithin(t, msgClaimAttempt, 1, readinessBound)
-	f.awaitClaimedBy(t, id, claimBound)
+	f.awaitCommittedRetry(t, id, triggerSweep)
 	f.awaitClaimedEntry(t)
-	f.assertNoSecretLogged(t, id, daemonPayloadMarker)
+	f.assertNoSecretLogged(t, capturedToken(t.Context(), t, f.sqlDB, id), daemonPayloadMarker)
 	stop()
 	if n := f.logs.countMessage(msgEstablished); n != 0 {
 		t.Errorf("%q logged %d times with the listener disabled, want 0", msgEstablished, n)

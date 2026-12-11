@@ -109,6 +109,31 @@ func (h *wiringHarness) assertPoolDiscipline(t *testing.T) {
 	}
 }
 
+// assertPoolDisciplineWithCommit requires Main to have received only claims, and Heartbeat only
+// renewals followed by exactly stmts in that order, with every renewal before the first commit
+// statement (FR-009, FR-010).
+func (h *wiringHarness) assertPoolDisciplineWithCommit(t *testing.T, stmts ...string) {
+	t.Helper()
+	for _, s := range h.mainConn.recorded() {
+		if s.query != claimStatement {
+			t.Errorf("Main pool received %q, want only claimStatement", s.query)
+		}
+	}
+	var commits []string
+	for _, s := range h.heartbeatConn.recorded() {
+		switch {
+		case s.query == renewalStatement && len(commits) > 0:
+			t.Errorf("Heartbeat pool received a renewal after commit statement %q", commits[len(commits)-1])
+		case s.query == renewalStatement:
+		default:
+			commits = append(commits, s.query)
+		}
+	}
+	if !reflect.DeepEqual(commits, stmts) && (len(commits) != 0 || len(stmts) != 0) {
+		t.Errorf("Heartbeat pool commit statements %q, want %q", commits, stmts)
+	}
+}
+
 // wrapAttempt replaces attemptClaim with the production claimOneTask plus a signal when it returns.
 func (h *wiringHarness) wrapAttempt() <-chan struct{} {
 	attemptReturned := make(chan struct{})
@@ -226,8 +251,8 @@ func TestHeartbeatWiring_ProductionStepNeverRenews(t *testing.T) {
 	if n := h.tickers.created.Load(); n != 1 || !h.tickers.allStopped() {
 		t.Errorf("%d heartbeat tickers (all stopped: %v), want 1 stopped", n, h.tickers.allStopped())
 	}
-	if c, n := h.heartbeatConn.counts().connects, len(h.heartbeatConn.recorded()); c != 0 || n != 0 {
-		t.Errorf("Heartbeat pool connects = %d, renewals = %d; want 0 and 0", c, n)
+	if c, renewals := h.heartbeatConn.counts().connects, h.heartbeatConn.countStatement(renewalStatement); c != 1 || renewals != 0 {
+		t.Errorf("Heartbeat pool connects = %d, renewals = %d; want 1 and 0", c, renewals)
 	}
 	if n := h.heartbeatWarnings(); n != 0 {
 		t.Errorf("%d heartbeat warnings, want 0", n)
@@ -250,7 +275,10 @@ func TestHeartbeatWiring_ProductionStepNeverRenews(t *testing.T) {
 		}
 	}
 	stopAndRequireNil(t, cancel, result)
-	h.assertPoolDiscipline(t)
+	h.assertPoolDisciplineWithCommit(t, retryCommitStatement, notifyEligibleStatement)
+	if c := h.heartbeatConn.counts(); c.begins != 1 || c.commits != 1 || c.rollbacks != 0 {
+		t.Errorf("Heartbeat pool begins/commits/rollbacks = %d/%d/%d, want 1/1/0", c.begins, c.commits, c.rollbacks)
+	}
 }
 
 func TestHeartbeatWiring_ProductionRenewalBound(t *testing.T) {
@@ -684,7 +712,7 @@ func TestHeartbeatWiring_AttemptRejectsInvalidInterval(t *testing.T) {
 
 	t.Run("huge interval", func(t *testing.T) {
 		f := newFixture(t, 1<<40, math.MaxInt)
-		f.d.handleClaimedTask = func(context.Context, claimedTask) {}
+		f.d.handleClaimedTask = func(context.Context, claimedTask) (executionResult, bool) { return executionResult{}, false }
 		f.d.attemptClaim(context.Background(), triggerSweep)
 		awaitClaimOutcome(t, f.logs, claimOutcomeClaimed)
 		if n := f.tickers.created.Load(); n != 1 {

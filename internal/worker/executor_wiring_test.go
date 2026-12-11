@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"cronos/internal/task"
 )
 
 // ---------------------------------------------------------------------------
@@ -152,15 +154,16 @@ func TestExecutionWiring_ProductionStepExecutesClaimedTask(t *testing.T) {
 	entries := h.td.logs.snapshot()
 	claimAt := slices.IndexFunc(entries, func(e recordedEntry) bool { return e.msg == msgClaimAttempt })
 	execAt := slices.IndexFunc(entries, func(e recordedEntry) bool { return e.msg == msgTaskExecuted })
-	if claimAt < 0 || execAt <= claimAt {
-		t.Errorf("entries %+v, want the claim entry, then the execution entry", entries)
+	commitAt := slices.IndexFunc(entries, func(e recordedEntry) bool { return e.msg == msgTaskCommit })
+	if claimAt < 0 || execAt <= claimAt || commitAt <= execAt {
+		t.Errorf("entries %+v, want the claim entry, then the execution entry, then the commit entry", entries)
 	}
 	assertExecutionEntry(t, h.td.logs, slog.LevelDebug, msgTaskExecuted, executionAttrs(executionSucceeded, 1, http.StatusOK), "")
 	if n := len(h.mainConn.recorded()); n != 1 {
 		t.Errorf("Main pool received %d statements, want only the claim", n)
 	}
 	stopAndRequireNil(t, cancel, result)
-	h.assertPoolDiscipline(t)
+	h.assertPoolDisciplineWithCommit(t, successCommitStatement)
 }
 
 func TestExecutionWiring_LogEntryPerOutcome(t *testing.T) {
@@ -172,22 +175,25 @@ func TestExecutionWiring_LogEntryPerOutcome(t *testing.T) {
 		msg       string
 		attrs     map[string]any
 		wantError string
+		state     task.State
 	}{
 		{
 			"success", wiringWebhookPayload, reply(http.StatusOK, "ok"), slog.LevelDebug, msgTaskExecuted,
-			executionAttrs(executionSucceeded, 1, http.StatusOK), "",
+			executionAttrs(executionSucceeded, 1, http.StatusOK), "", task.StateSucceeded,
 		},
 		{
 			"permanent failure", wiringWebhookPayload, reply(http.StatusNotFound, "no"), slog.LevelWarn, msgTaskExecutionFailed,
 			executionAttrs(executionPermanentFailure, 1, http.StatusNotFound), "worker: execution: webhook answered: HTTP 404",
+			task.StateEligible,
 		},
 		{
 			"transient failure", wiringWebhookPayload, reply(http.StatusInternalServerError, "down"), slog.LevelWarn, msgTaskExecutionFailed,
 			executionAttrs(executionTransientFailure, 4, http.StatusInternalServerError), "worker: execution: webhook answered: HTTP 500",
+			task.StateEligible,
 		},
 		{
 			"empty object", `{}`, reply(http.StatusOK, ""), slog.LevelDebug, msgTaskExecuted,
-			executionAttrs(executionSucceeded, 0, 0), "",
+			executionAttrs(executionSucceeded, 0, 0), "", task.StateSucceeded,
 		},
 	}
 	for _, tc := range cases {
@@ -198,6 +204,7 @@ func TestExecutionWiring_LogEntryPerOutcome(t *testing.T) {
 			<-attemptReturned
 			stopAndRequireNil(t, cancel, result)
 			assertExecutionEntry(t, h.td.logs, tc.level, tc.msg, tc.attrs, tc.wantError)
+			assertSingleCommitEntry(t, h.td.logs, commitCommitted, tc.state)
 		})
 	}
 	t.Run("cancelled after a received 503", func(t *testing.T) {
@@ -212,6 +219,7 @@ func TestExecutionWiring_LogEntryPerOutcome(t *testing.T) {
 		stopAndRequireNil(t, cancel, result)
 		assertExecutionEntry(t, h.td.logs, slog.LevelDebug, msgTaskExecuted,
 			executionAttrs(executionCancelled, 1, http.StatusServiceUnavailable), "worker: lease lost")
+		assertSingleCommitEntry(t, h.td.logs, commitSkipped, "")
 	})
 }
 
@@ -312,6 +320,8 @@ func TestExecutionWiring_LeaseLostAbortsExecution(t *testing.T) {
 		t.Error("the try's context did not end")
 	}
 	assertExecutionEntry(t, h.td.logs, slog.LevelDebug, msgTaskExecuted, executionAttrs(executionCancelled, 1, 0), "worker: lease lost")
+	assertSingleCommitEntry(t, h.td.logs, commitSkipped, "")
+	h.assertPoolDiscipline(t)
 	lost := h.td.logs.waitForMessage(t, msgLeaseLost)
 	if want := map[string]any{"task_id": "task-1", "workflow_id": "workflow-1"}; fmt.Sprint(lost.attrs) != fmt.Sprint(want) {
 		t.Errorf("lease-lost warning attributes %v, want %v", lost.attrs, want)

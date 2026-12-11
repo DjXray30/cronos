@@ -246,6 +246,7 @@ func TestExecutionIntegration_DaemonExecutesSweepClaimedTask(t *testing.T) {
 		entry.attrs["outcome"] != any(string(executionSucceeded)) {
 		t.Errorf("execution entry %v, want task_id %s, workflow_id %s, attempt_count 3, outcome success", entry.attrs, f.id, f.wf)
 	}
+	f.requireCommittedSuccess(t, "answer 1")
 }
 
 func TestExecutionIntegration_HeldExecutionRenewsLease(t *testing.T) {
@@ -271,7 +272,7 @@ func TestExecutionIntegration_HeldExecutionRenewsLease(t *testing.T) {
 	ctx := t.Context()
 	setLease(ctx, t, f.sqlDB, f.id, "expires_at = NOW() + $2::interval", "2 seconds")
 	f.tickers.fire()
-	pollUntil(t, readinessBound, "Lease renewed during the execution", func(ctx context.Context) bool {
+	pollUntil(t, "Lease renewed during the execution", func(ctx context.Context) bool {
 		var ahead bool
 		err := f.sqlDB.QueryRowContext(ctx,
 			"SELECT expires_at > NOW() + interval '20 seconds' FROM tasks WHERE id = $1", f.id).Scan(&ahead)
@@ -283,6 +284,7 @@ func TestExecutionIntegration_HeldExecutionRenewsLease(t *testing.T) {
 	if entry.attrs["outcome"] != any(string(executionSucceeded)) || entry.attrs["tries"] != any(int64(1)) {
 		t.Errorf("execution entry %v, want success after 1 try", entry.attrs)
 	}
+	f.requireCommittedSuccess(t, "done")
 }
 
 func TestExecutionIntegration_RetriesLeaveRowUnchanged(t *testing.T) {
@@ -308,16 +310,16 @@ func TestExecutionIntegration_RetriesLeaveRowUnchanged(t *testing.T) {
 	letProceed()
 	entry := f.awaitExecutionEntry(t)
 	stop()
-	after := readTask(ctx, t, f.sqlDB, f.id)
 
 	if entry.attrs["outcome"] != any(string(executionSucceeded)) || entry.attrs["tries"] != any(int64(3)) {
 		t.Errorf("execution entry %v, want success after 3 tries", entry.attrs)
 	}
-	if claimed.state != "Claimed" || after.state != "Claimed" || after.resultPayload.Valid {
-		t.Errorf("rows %+v then %+v, want Claimed both times and no result_payload", claimed, after)
+	if claimed.state != "Claimed" {
+		t.Errorf("row %+v at claim time, want Claimed", claimed)
 	}
-	if after.attemptCount != claimed.attemptCount || after.nextEligibleAt != claimed.nextEligibleAt ||
-		after.workerID != claimed.workerID || after.leaseToken != claimed.leaseToken {
-		t.Errorf("row changed by the execution:\n claimed %+v\n after   %+v", claimed, after)
+	f.requireCommittedSuccess(t, "answer 3")
+	if after := readTask(ctx, t, f.sqlDB, f.id); after.attemptCount != claimed.attemptCount || after.nextEligibleAt != claimed.nextEligibleAt ||
+		after.workerID != claimed.workerID {
+		t.Errorf("commit changed attempt_count, next_eligible_at or worker_id:\n claimed %+v\n after   %+v", claimed, after)
 	}
 }

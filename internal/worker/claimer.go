@@ -40,6 +40,23 @@ RETURNING id, payload, lease_token, attempt_count, workflow_id`
 // characters, not bytes, so identities are measured in runes.
 const maxWorkerIdentityLength = 255
 
+// emptyWorkerIdentityProblem is the text workerIdentityProblem returns for an empty or
+// all-whitespace identity.
+const emptyWorkerIdentityProblem = "Worker identity is empty"
+
+// workerIdentityProblem returns "" if identity can be stored in tasks.worker_id, or else why not:
+// it is blank, or longer than maxWorkerIdentityLength runes. Claim, renewal and commit validation
+// all use it so they report the same text.
+func workerIdentityProblem(identity string) string {
+	if strings.TrimSpace(identity) == "" {
+		return emptyWorkerIdentityProblem
+	}
+	if n := utf8.RuneCountInString(identity); n > maxWorkerIdentityLength {
+		return fmt.Sprintf("Worker identity exceeds %d characters (got %d)", maxWorkerIdentityLength, n)
+	}
+	return ""
+}
+
 // errInvalidClaimInput is wrapped by every claimTask argument error. Those are returned before any
 // Datastore call; match them with errors.Is.
 var errInvalidClaimInput = errors.New("worker: invalid claim input")
@@ -116,14 +133,11 @@ func claimTask(ctx context.Context, ds claimDatastore, workerIdentity string, le
 // nil, identity blank, identity over maxWorkerIdentityLength runes, Lease TTL not positive. A typed
 // nil pointer inside ds is not caught; the Daemon nil-checks the Main pool before calling.
 func validateClaimInput(ds claimDatastore, workerIdentity string, leaseTTLSeconds int) error {
-	switch n := utf8.RuneCountInString(workerIdentity); {
+	switch problem := workerIdentityProblem(workerIdentity); {
 	case ds == nil:
 		return fmt.Errorf("%w: Datastore handle is nil", errInvalidClaimInput)
-	case strings.TrimSpace(workerIdentity) == "":
-		return fmt.Errorf("%w: Worker identity is empty", errInvalidClaimInput)
-	case n > maxWorkerIdentityLength:
-		return fmt.Errorf("%w: Worker identity exceeds %d characters (got %d)",
-			errInvalidClaimInput, maxWorkerIdentityLength, n)
+	case problem != "":
+		return fmt.Errorf("%w: %s", errInvalidClaimInput, problem)
 	case leaseTTLSeconds <= 0:
 		return fmt.Errorf("%w: Lease TTL must be greater than 0 (got %d)", errInvalidClaimInput, leaseTTLSeconds)
 	default:

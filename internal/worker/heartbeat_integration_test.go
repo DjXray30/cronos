@@ -193,7 +193,7 @@ func TestHeartbeatIntegration_DaemonRenewsAndDetectsLeaseLoss(t *testing.T) {
 
 	setLease(ctx, t, f.sqlDB, id, "expires_at = NOW() + $2::interval", "2 seconds")
 	tickers.fire()
-	pollUntil(t, readinessBound, "Lease renewed by the heartbeat", func(ctx context.Context) bool {
+	pollUntil(t, "Lease renewed by the heartbeat", func(ctx context.Context) bool {
 		var ahead bool
 		err := f.sqlDB.QueryRowContext(ctx,
 			"SELECT expires_at > NOW() + interval '20 seconds' FROM tasks WHERE id = $1", id).Scan(&ahead)

@@ -212,9 +212,11 @@ func (f *listenerIntegration) notifyAndAwait(t *testing.T, payload string) {
 	f.wakes.waitAtLeastWithin(t, base+1, wakeBound)
 }
 
-// pollUntil re-evaluates cond every 10 ms until it holds or timeout passes.
-func pollUntil(t *testing.T, timeout time.Duration, what string, cond func(ctx context.Context) bool) {
+// pollUntil re-evaluates cond every 10 ms until it holds or readinessBound passes. Every caller
+// uses the same 5 s margin, so the bound is fixed rather than a parameter.
+func pollUntil(t *testing.T, what string, cond func(ctx context.Context) bool) {
 	t.Helper()
+	const timeout = readinessBound
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	tick := time.NewTicker(10 * time.Millisecond)
@@ -316,7 +318,7 @@ func TestListenerIntegration_ReconnectsAfterTermination(t *testing.T) {
 
 	findListener := func() int32 {
 		var pid int32
-		pollUntil(t, 5*time.Second, "one live listener backend", func(ctx context.Context) bool {
+		pollUntil(t, "one live listener backend", func(ctx context.Context) bool {
 			rows, err := f.notifier.Query(ctx, `SELECT pid FROM pg_stat_activity
 				WHERE datname = current_database()
 				  AND application_name = $1
@@ -371,7 +373,7 @@ func TestListenerIntegration_NoSessionAfterRun(t *testing.T) {
 	if err := f.runErr; err != nil {
 		t.Fatalf("Run() = %v, want nil", err)
 	}
-	pollUntil(t, 5*time.Second, "no listener session", func(ctx context.Context) bool {
+	pollUntil(t, "no listener session", func(ctx context.Context) bool {
 		var n int
 		err := f.notifier.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
 			WHERE datname = current_database() AND application_name = $1 AND pid <> pg_backend_pid()`,

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"cronos/internal/db"
+	"cronos/internal/task"
 )
 
 // ---------------------------------------------------------------------------
@@ -31,9 +33,16 @@ var (
 
 // newInitClaimDaemon returns a production New() Daemon passed through Init with validConfig and
 // claim-fake pools, with a recording logger.
-func newInitClaimDaemon(t *testing.T) (d *Daemon, mainConn, heartbeatConn *claimFakeConnector, logs *logStore) {
+func newInitClaimDaemon(t *testing.T) (d *Daemon, mainConn *claimFakeConnector, heartbeatConn *renewalFakeConnector, logs *logStore) {
 	t.Helper()
-	pools, mainConn, heartbeatConn := newClaimFakePools(t)
+	mainConn, heartbeatConn = newClaimFakeConnector(), newRenewalFakeConnector()
+	heartbeatDB := sql.OpenDB(heartbeatConn)
+	t.Cleanup(func() {
+		if err := heartbeatDB.Close(); err != nil {
+			t.Errorf("close fake pool: %v", err)
+		}
+	})
+	pools := &db.Pools{Main: newClaimFakeDB(t, mainConn), Heartbeat: heartbeatDB}
 	logger, logs := newRecordingLogger()
 	d = New()
 	if err := d.Init(validConfig(), pools, logger); err != nil {
@@ -101,6 +110,22 @@ func TestClaimAttempt_WakeAndSweepClaimWithDaemonIdentity(t *testing.T) {
 	}
 }
 
+// assertNoOpCommitEntry requires e to be the FR-013 entry of a committed no-op Success for taskID on
+// workflowID at attempt 1.
+func assertNoOpCommitEntry(t *testing.T, e recordedEntry, taskID, workflowID string) {
+	t.Helper()
+	want := []slog.Attr{
+		slog.String("task_id", taskID),
+		slog.String("workflow_id", workflowID),
+		slog.Int("attempt_count", 1),
+		slog.String("outcome", string(commitCommitted)),
+		slog.String("state", string(task.StateSucceeded)),
+	}
+	if e.level != slog.LevelDebug || e.msg != msgTaskCommit || !slogAttrsEqual(e.ordered, want) {
+		t.Errorf("commit entry = %s %q %v, want DEBUG %q %v", e.level, e.msg, e.ordered, msgTaskCommit, want)
+	}
+}
+
 func TestClaimAttempt_LogEntriesPerOutcome(t *testing.T) {
 	cases := []struct {
 		outcome claimOutcome
@@ -120,10 +145,7 @@ func TestClaimAttempt_LogEntriesPerOutcome(t *testing.T) {
 				d.attemptClaim(context.Background(), source)
 
 				entries := logs.snapshot()
-				wantEntries := 1
-				if tc.outcome == claimOutcomeFailed || tc.outcome == claimOutcomeClaimed {
-					wantEntries = 2
-				}
+				wantEntries := map[claimOutcome]int{claimOutcomeNone: 1, claimOutcomeFailed: 2, claimOutcomeClaimed: 3}[tc.outcome]
 				if len(entries) != wantEntries {
 					t.Fatalf("got %d entries, want %d: %+v", len(entries), wantEntries, entries)
 				}
@@ -139,6 +161,7 @@ func TestClaimAttempt_LogEntriesPerOutcome(t *testing.T) {
 				if tc.outcome == claimOutcomeClaimed {
 					e = entries[0]
 					assertNoOpExecutionEntry(t, entries[1], testClaimTaskID, "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c")
+					assertNoOpCommitEntry(t, entries[2], testClaimTaskID, "5d0c3b9a-2e14-4f6a-8b7c-9d0e1f2a3b4c")
 				}
 				wantAttrs := map[string]any{"source": string(source), "outcome": string(tc.outcome)}
 				if tc.outcome == claimOutcomeClaimed {

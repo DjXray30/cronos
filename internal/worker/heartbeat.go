@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"cronos/internal/db"
 )
@@ -99,18 +97,15 @@ func renewLease(ctx context.Context, ds renewalDatastore, l lease, leaseTTLSecon
 // maxWorkerIdentityLength runes (Postgres counts VARCHAR length in characters), non-positive Lease
 // TTL. Messages name the field, never the token.
 func validateRenewalInput(ds renewalDatastore, l lease, leaseTTLSeconds int) error {
-	switch n := utf8.RuneCountInString(l.workerIdentity); {
+	switch problem := workerIdentityProblem(l.workerIdentity); {
 	case ds == nil:
 		return fmt.Errorf("%w: Datastore handle is nil", errInvalidRenewalInput)
 	case l.taskID == "":
 		return fmt.Errorf("%w: Task id is empty", errInvalidRenewalInput)
 	case l.token == "":
 		return fmt.Errorf("%w: Lease token is empty", errInvalidRenewalInput)
-	case strings.TrimSpace(l.workerIdentity) == "":
-		return fmt.Errorf("%w: Worker identity is empty", errInvalidRenewalInput)
-	case n > maxWorkerIdentityLength:
-		return fmt.Errorf("%w: Worker identity exceeds %d characters (got %d)",
-			errInvalidRenewalInput, maxWorkerIdentityLength, n)
+	case problem != "":
+		return fmt.Errorf("%w: %s", errInvalidRenewalInput, problem)
 	case leaseTTLSeconds <= 0:
 		return fmt.Errorf("%w: Lease TTL must be greater than 0 (got %d)", errInvalidRenewalInput, leaseTTLSeconds)
 	default:
@@ -142,8 +137,10 @@ func heartbeatIntervalError(scope string, intervalSeconds, leaseTTLSeconds int) 
 	}
 }
 
-// heartbeatInterval converts seconds to a Duration, saturating at math.MaxInt64: an overflow would
-// wrap negative and make time.NewTicker panic. Callers have already rejected non-positive values.
+// heartbeatInterval converts a positive seconds setting to a Duration, saturating at
+// math.MaxInt64 instead of overflowing to a negative value that would make time.NewTicker panic.
+// Despite the name, it also converts LEASE_TTL_SECONDS for the commit bound. Callers reject
+// non-positive values first.
 func heartbeatInterval(seconds int) time.Duration {
 	if int64(seconds) > math.MaxInt64/int64(time.Second) {
 		return time.Duration(math.MaxInt64)
@@ -151,12 +148,27 @@ func heartbeatInterval(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// heldTaskOutcome is what holdClaimedTask reports after the heartbeat has stopped: the step's
+// result, whether an execution ran, and whether the Lease is unproven, in which case nothing may be
+// committed.
+type heldTaskOutcome struct {
+	// result is the step's report; meaningful only when executed is true.
+	result executionResult
+	// executed reports that an execution ran and should be committed. It is always true in
+	// production; test stubs set it false so no commit follows.
+	executed bool
+	// leaseUnproven reports that the heartbeat ended the context with errLeaseLost or
+	// errHeartbeatFailed, so this Worker may no longer own the Task.
+	leaseUnproven bool
+}
+
 // holdClaimedTask renews task's Lease while handleClaimedTask runs, then stops the heartbeat and
-// waits for it, so no heartbeat outlives the attempt. The heartbeat-derived context is a child of
-// the attempt's context, never the root (O-2): SIGTERM leaves renewals running during the drain,
-// and only the drain bound cancels them. If the heartbeat ends the context, its cause is
-// errLeaseLost or errHeartbeatFailed; a step return or drain timeout carries neither.
-func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) {
+// waits for it before returning, so no renewal overlaps or follows the caller's commit. The
+// heartbeat context derives from attemptCtx, never the root (O-2): SIGTERM leaves renewals running
+// during the drain, and only the drain bound stops them. Lease loss or a failed renewal cancels the
+// context with errLeaseLost or errHeartbeatFailed, reported as leaseUnproven. A renewal that loses
+// the race with the step's return records no cause; the commit's own Lease match then decides.
+func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) heldTaskOutcome {
 	heartbeatCtx, cancel := context.WithCancelCause(attemptCtx)
 	defer cancel(nil)
 	hb := heartbeat{
@@ -167,9 +179,15 @@ func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) {
 		workflowID:      task.workflowID,
 	}
 	heartbeatDone := d.startGoroutine(heartbeatCtx, func(ctx context.Context) { d.runHeartbeat(ctx, hb) })
-	d.handleClaimedTask(heartbeatCtx, task)
+	result, executed := d.handleClaimedTask(heartbeatCtx, task)
 	cancel(nil)
 	<-heartbeatDone
+	cause := context.Cause(heartbeatCtx)
+	return heldTaskOutcome{
+		result:        result,
+		executed:      executed,
+		leaseUnproven: errors.Is(cause, errLeaseLost) || errors.Is(cause, errHeartbeatFailed),
+	}
 }
 
 // runHeartbeat renews hb's Lease once per interval, the first one interval after it starts. Missed

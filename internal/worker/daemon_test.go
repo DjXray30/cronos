@@ -31,6 +31,9 @@ type recordedEntry struct {
 	level slog.Level
 	msg   string
 	attrs map[string]any
+	// ordered holds the attributes in emission order: the logger's WithAttrs attributes first, then
+	// the record's.
+	ordered []slog.Attr
 }
 
 type logStore struct {
@@ -58,16 +61,19 @@ func (*recordingHandler) Enabled(context.Context, slog.Level) bool { return true
 
 func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
 	attrs := make(map[string]any, len(h.attrs)+r.NumAttrs())
+	ordered := make([]slog.Attr, 0, len(h.attrs)+r.NumAttrs())
 	for _, a := range h.attrs {
 		attrs[a.Key] = a.Value.Any()
+		ordered = append(ordered, a)
 	}
 	r.Attrs(func(a slog.Attr) bool {
 		attrs[a.Key] = a.Value.Any()
+		ordered = append(ordered, a)
 		return true
 	})
 	s := h.store
 	s.mu.Lock()
-	s.entries = append(s.entries, recordedEntry{level: r.Level, msg: r.Message, attrs: attrs})
+	s.entries = append(s.entries, recordedEntry{level: r.Level, msg: r.Message, attrs: attrs, ordered: ordered})
 	var hook func()
 	if s.hook != nil && s.hookMsg == r.Message {
 		hook, s.hook = s.hook, nil
@@ -227,7 +233,7 @@ func validConfig() *config.Config {
 	return &config.Config{
 		ListenFallbackSweepSeconds: 30, ShutdownTimeoutSeconds: 15,
 		DatabaseURL: "postgres://worker-test.invalid/cronos", LeaseTTLSeconds: 30,
-		HeartbeatIntervalSeconds: 10,
+		HeartbeatIntervalSeconds: 10, MaxTaskAttempts: 3,
 	}
 }
 
@@ -463,6 +469,8 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 			c.HeartbeatIntervalSeconds, c.LeaseTTLSeconds = 0, 0
 			return c
 		}(), pools, logger, "LEASE_TTL_SECONDS must be greater than 0 (got 0)"},
+		{"max task attempts zero", func() *config.Config { c := validConfig(); c.MaxTaskAttempts = 0; return c }(), pools, logger, "MAX_TASK_ATTEMPTS must be greater than 0 (got 0)"},
+		{"max task attempts negative", func() *config.Config { c := validConfig(); c.MaxTaskAttempts = -1; return c }(), pools, logger, "MAX_TASK_ATTEMPTS must be greater than 0 (got -1)"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

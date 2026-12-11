@@ -194,18 +194,26 @@ func HandleTaskFailure(taskID string, token string, workerID string, currentAtte
         db.Exec(`UPDATE workflows SET status = 'Failed', updated_at = NOW() 
                  WHERE id = (SELECT workflow_id FROM tasks WHERE id = $1)`, taskID)
     } else {
-        // Temporary failure: Exponential backoff
-        backoffMinutes := math.Pow(2, float64(currentAttempt))
-        
-        db.Exec(`UPDATE tasks 
-                 SET state = 'Eligible', 
+        // Temporary failure: exponential backoff, in one transaction (S-18).
+        tx := db.Begin()
+        res := tx.Exec(`UPDATE tasks
+                 SET state = 'Eligible',
                      lease_token = NULL,
                      worker_id = NULL,
-                     next_eligible_at = NOW() + INTERVAL '? minutes'
-                 WHERE id = $1 AND lease_token = $2 AND worker_id = $3 AND expires_at > NOW()`, backoffMinutes, taskID, token, workerID)
+                     next_eligible_at = NOW() + ($4 * INTERVAL '1 minute')
+                 WHERE id = $1 AND lease_token = $2 AND worker_id = $3 AND expires_at > NOW()`,
+                 taskID, token, workerID, int64(1)<<currentAttempt)
+        if res.RowsAffected() != 1 {
+            tx.Rollback() // 0 rows: Lease lost, rejected, no notification; any other count: failed
+            return
+        }
+        tx.Exec(`SELECT pg_notify('task_eligible', $1)`, taskID)
+        tx.Commit() // the notification is delivered only if this commit succeeds
     }
 }
 ```
+
+**Commit scope (S-18):** The `CascadeFailure` call and the Workflow-failure `UPDATE` in the poison branch belong to S-22 (failure cascading), not to the commit, which writes only the poison-Task `UPDATE`.
 
 **Distinction:** A task that has never been attempted will sit in `Pending` or `Eligible` with `attempt_count = 0`. Repeated failures increment the `attempt_count`. A poison task is cleanly identified as reaching the terminal `Failed` state exclusively via `attempt_count >= MAX_TASK_ATTEMPTS`, avoiding infinite retry loops while preserving the task's exact failure telemetry.
 
