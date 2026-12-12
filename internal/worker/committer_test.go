@@ -388,8 +388,250 @@ func runSingleCommitOutcomes(t *testing.T, cf commitFunc, query string) {
 	}
 }
 
+// successTransactionStatements is the statement sequence of a committed success transaction
+// (021/FR-007): the success update, then the three DAG evaluation statements.
+var successTransactionStatements = []string{
+	successCommitStatement, workflowLockStatement, eligibilityStatement, workflowCompletionStatement,
+}
+
+// successTxCase is one success-transaction case on the renewal fake. respond answers each commit
+// statement; nil means one row each.
+type successTxCase struct {
+	name                             string
+	respond                          func(call int, query string, cancel context.CancelFunc) commitResponse
+	beginErr, commitErr, rollbackErr error
+	wantQueries                      []string
+	wantCounts                       renewalFakeCounts // connects ignored
+	checkRollback                    bool
+	wantOutcome                      commitOutcome
+	wantErrs                         []error
+	wantNilErr                       bool
+	// wantPrefix, if set, is the error text's required prefix.
+	wantPrefix string
+}
+
+// successRows answers the success update with updateRows and every evaluation statement with one
+// row.
+func successRows(updateRows int64) func(int, string, context.CancelFunc) commitResponse {
+	return func(_ int, query string, _ context.CancelFunc) commitResponse {
+		if query == successCommitStatement {
+			return commitResponse{rowsAffected: updateRows}
+		}
+		return commitResponse{rowsAffected: 1}
+	}
+}
+
+// successAnswer answers query with answer and every other commit statement with one row.
+func successAnswer(query string, answer commitResponse) func(int, string, context.CancelFunc) commitResponse {
+	return func(_ int, q string, _ context.CancelFunc) commitResponse {
+		if q == query {
+			return answer
+		}
+		return commitResponse{rowsAffected: 1}
+	}
+}
+
+func runSuccessTxCase(t *testing.T, tc successTxCase) {
+	t.Helper()
+	sqlDB, connector := newRenewalFakeDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	connector.mu.Lock()
+	connector.beginErr, connector.commitErr, connector.rollbackErr = tc.beginErr, tc.commitErr, tc.rollbackErr
+	connector.mu.Unlock()
+	if tc.respond != nil {
+		connector.setCommitRespond(func(call int, query string) commitResponse {
+			return tc.respond(call, query, cancel)
+		})
+	}
+
+	outcome, err := commitSuccess(ctx, sqlDB, testCommitLease, 1, testResultJSON)
+	if outcome != tc.wantOutcome {
+		t.Fatalf("outcome = %q, want %q (err %v)", outcome, tc.wantOutcome, err)
+	}
+	if tc.wantNilErr != (err == nil) {
+		t.Fatalf("error = %v, want nil: %v", err, tc.wantNilErr)
+	}
+	for _, want := range tc.wantErrs {
+		if !errors.Is(err, want) {
+			t.Fatalf("error %v does not match %v", err, want)
+		}
+	}
+	if err != nil {
+		assertCommitErrorClean(t, err, task.StateSucceeded)
+		if tc.wantPrefix != "" && !strings.HasPrefix(err.Error(), tc.wantPrefix) {
+			t.Fatalf("error %q does not start with %q", err, tc.wantPrefix)
+		}
+	}
+	assertCommitStatements(t, connector, tc.wantQueries...)
+	c := connector.counts()
+	if c.begins != tc.wantCounts.begins || c.commits != tc.wantCounts.commits {
+		t.Fatalf("counts = %+v, want begins %d commits %d", c, tc.wantCounts.begins, tc.wantCounts.commits)
+	}
+	if tc.checkRollback && c.rollbacks != tc.wantCounts.rollbacks {
+		t.Fatalf("rollbacks = %d, want %d", c.rollbacks, tc.wantCounts.rollbacks)
+	}
+}
+
 func TestCommitSuccess_Outcomes(t *testing.T) {
-	runSingleCommitOutcomes(t, successCommitFunc(), successCommitStatement)
+	update := []string{successCommitStatement}
+	committedCounts := renewalFakeCounts{begins: 1, commits: 1}
+	rolledBack := renewalFakeCounts{begins: 1, rollbacks: 1}
+	statementErr := successAnswer(successCommitStatement, commitResponse{err: errCommitFakeStatement})
+	rowsAffectedErr := successAnswer(successCommitStatement,
+		commitResponse{rowsAffected: 1, rowsAffectedErr: errCommitFakeRowsAffected})
+	cases := []successTxCase{
+		{
+			name: "one row", respond: successRows(1),
+			wantQueries: successTransactionStatements, wantCounts: committedCounts, checkRollback: true,
+			wantOutcome: commitCommitted, wantNilErr: true,
+		},
+		{
+			name: "zero rows", respond: successRows(0),
+			wantQueries: update, wantCounts: rolledBack, checkRollback: true,
+			wantOutcome: commitRejected, wantNilErr: true,
+		},
+		{
+			name: "zero rows, rollback fails", respond: successRows(0), rollbackErr: errCommitFakeRollback,
+			wantQueries: update, wantCounts: rolledBack, checkRollback: true,
+			wantOutcome: commitRejected, wantErrs: []error{errCommitFakeRollback},
+			wantPrefix: "worker: commit: Succeeded: rollback: ",
+		},
+		{
+			name: "two rows", respond: successRows(2),
+			wantQueries: update, wantCounts: rolledBack, checkRollback: true,
+			wantOutcome: commitFailed, wantErrs: []error{errUnexpectedCommitRowCount},
+		},
+		{
+			name: "two rows, rollback fails", respond: successRows(2), rollbackErr: errCommitFakeRollback,
+			wantQueries: update, wantCounts: rolledBack, checkRollback: true,
+			wantOutcome: commitFailed, wantErrs: []error{errUnexpectedCommitRowCount, errCommitFakeRollback},
+		},
+		{
+			name: "statement error", respond: statementErr,
+			wantQueries: update, wantCounts: rolledBack, checkRollback: true,
+			wantOutcome: commitFailed, wantErrs: []error{errCommitFakeStatement},
+			wantPrefix: "worker: commit: Succeeded: update: ",
+		},
+		{
+			name: "statement error, rollback fails", respond: statementErr, rollbackErr: errCommitFakeRollback,
+			wantQueries: update, wantCounts: rolledBack, checkRollback: true,
+			wantOutcome: commitFailed, wantErrs: []error{errCommitFakeStatement, errCommitFakeRollback},
+		},
+		{
+			name: "rows affected error", respond: rowsAffectedErr,
+			wantQueries: update, wantCounts: rolledBack, checkRollback: true,
+			wantOutcome: commitFailed, wantErrs: []error{errCommitFakeRowsAffected},
+			wantPrefix: "worker: commit: Succeeded: rows affected: ",
+		},
+		{
+			name: "cancelled mid-statement",
+			respond: func(_ int, _ string, cancel context.CancelFunc) commitResponse {
+				return commitResponse{err: errCommitFakeUnrelated, hook: func(context.Context) { cancel() }}
+			},
+			// database/sql may roll back on cancellation itself, so the rollback count is not exact.
+			wantQueries: update, wantCounts: renewalFakeCounts{begins: 1}, checkRollback: false,
+			wantOutcome: commitFailed, wantErrs: []error{context.Canceled, errCommitFakeUnrelated},
+		},
+		{
+			name: "begin error", beginErr: errCommitFakeBegin,
+			wantQueries: nil, wantCounts: renewalFakeCounts{begins: 1}, checkRollback: true,
+			wantOutcome: commitFailed, wantErrs: []error{errCommitFakeBegin},
+			wantPrefix: "worker: commit: Succeeded: begin: ",
+		},
+		{
+			name: "commit error", respond: successRows(1), commitErr: errCommitFakeCommit,
+			wantQueries: successTransactionStatements, wantCounts: committedCounts, checkRollback: true,
+			wantOutcome: commitFailed, wantErrs: []error{errCommitFakeCommit},
+			wantPrefix: "worker: commit: Succeeded: commit: ",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { runSuccessTxCase(t, tc) })
+	}
+}
+
+func TestCommitSuccess_EvaluationFailures(t *testing.T) {
+	for i, step := range evaluationSteps {
+		query := evaluationStatements[i]
+		wantQueries := successTransactionStatements[:i+2]
+		for _, kind := range []struct {
+			name     string
+			answer   commitResponse
+			injected error
+			suffix   string
+		}{
+			{"statement error", commitResponse{err: errCommitFakeStatement}, errCommitFakeStatement, ": "},
+			{
+				"rows affected error",
+				commitResponse{rowsAffected: 1, rowsAffectedErr: errCommitFakeRowsAffected},
+				errCommitFakeRowsAffected,
+				" rows affected: ",
+			},
+		} {
+			for _, rollbackErr := range []error{nil, errCommitFakeRollback} {
+				name := step + "/" + kind.name
+				wantErrs := []error{kind.injected}
+				if rollbackErr != nil {
+					name += ", rollback fails"
+					wantErrs = append(wantErrs, rollbackErr)
+				}
+				t.Run(name, func(t *testing.T) {
+					runSuccessTxCase(t, successTxCase{
+						name: name, respond: successAnswer(query, kind.answer), rollbackErr: rollbackErr,
+						wantQueries: wantQueries, wantCounts: renewalFakeCounts{begins: 1, rollbacks: 1}, checkRollback: true,
+						wantOutcome: commitFailed, wantErrs: wantErrs,
+						wantPrefix: "worker: commit: Succeeded: evaluate: worker: DAG evaluation: " + step + kind.suffix,
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestCommitSuccess_EvaluationRowCounts(t *testing.T) {
+	invalid := []struct {
+		name        string
+		query       string
+		rows        int64
+		wantQueries []string
+	}{
+		{"lock 0", workflowLockStatement, 0, successTransactionStatements[:2]},
+		{"lock 2", workflowLockStatement, 2, successTransactionStatements[:2]},
+		{"completion 2", workflowCompletionStatement, 2, successTransactionStatements},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			runSuccessTxCase(t, successTxCase{
+				name: tc.name, respond: successAnswer(tc.query, commitResponse{rowsAffected: tc.rows}),
+				wantQueries: tc.wantQueries, wantCounts: renewalFakeCounts{begins: 1, rollbacks: 1}, checkRollback: true,
+				wantOutcome: commitFailed, wantErrs: []error{errUnexpectedEvaluationRowCount},
+				wantPrefix: "worker: commit: Succeeded: evaluate: worker: DAG evaluation: ",
+			})
+		})
+	}
+	for _, eligible := range []int64{0, 1, 7} {
+		for _, completed := range []int64{0, 1} {
+			name := "eligibility " + strconv.FormatInt(eligible, 10) + ", completion " + strconv.FormatInt(completed, 10)
+			t.Run(name, func(t *testing.T) {
+				runSuccessTxCase(t, successTxCase{
+					name: name,
+					respond: func(_ int, query string, _ context.CancelFunc) commitResponse {
+						switch query {
+						case eligibilityStatement:
+							return commitResponse{rowsAffected: eligible}
+						case workflowCompletionStatement:
+							return commitResponse{rowsAffected: completed}
+						default:
+							return commitResponse{rowsAffected: 1}
+						}
+					},
+					wantQueries: successTransactionStatements, wantCounts: renewalFakeCounts{begins: 1, commits: 1}, checkRollback: true,
+					wantOutcome: commitCommitted, wantNilErr: true,
+				})
+			})
+		}
+	}
 }
 
 func TestCommitTerminal_Outcomes(t *testing.T) {
@@ -403,7 +645,7 @@ func TestCommit_ParametersInTDDOrder(t *testing.T) {
 		if _, err := commitSuccess(t.Context(), sqlDB, l, 1, testResultJSON); err != nil {
 			t.Fatalf("commitSuccess() error = %v", err)
 		}
-		stmts := assertCommitStatements(t, connector, successCommitStatement)
+		stmts := assertCommitStatements(t, connector, successTransactionStatements...)
 		want := []driver.Value{testResultJSON, l.taskID, l.token, l.workerIdentity}
 		if !reflect.DeepEqual(stmts[0].args, want) {
 			t.Fatalf("args = %#v, want %#v", stmts[0].args, want)

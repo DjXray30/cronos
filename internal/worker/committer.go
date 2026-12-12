@@ -66,9 +66,9 @@ var (
 	errBackoffNotRepresentable = errors.New("worker: commit: backoff time not representable")
 )
 
-// commitDatastore is the part of the Heartbeat pool that commits use: ExecContext for the success
-// and terminal statements, BeginTx for the retry transaction. *sql.DB satisfies it in production;
-// tests can pass a *sql.Conn.
+// commitDatastore is the part of the Heartbeat pool that commits use: BeginTx for the success and
+// retry commits, which run several statements in one transaction, and ExecContext for the
+// single-statement terminal commit. *sql.DB satisfies it in production; tests can pass a *sql.Conn.
 type commitDatastore interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
@@ -240,25 +240,87 @@ func encodeResultPayload(result executionResult) (string, error) {
 	return string(encoded), nil
 }
 
-// commitSuccess writes Succeeded and resultJSON for l's Task in one statement, outside a
-// transaction. It returns committed (1 row), rejected (0 rows: Lease lost) or failed with an error.
-// Bad arguments and an ended ctx fail before any Datastore call; attemptCount is only validated.
-// Errors never contain the token or the result.
-func commitSuccess(ctx context.Context, ds commitDatastore, l lease, attemptCount int, resultJSON string) (commitOutcome, error) {
-	return execSingleCommit(ctx, ds, l, attemptCount, task.StateSucceeded,
-		successCommitStatement, resultJSON, l.taskID, l.token, l.workerIdentity)
+// commitSuccess marks l's Task Succeeded with resultJSON and runs evaluateOnSuccess in the same
+// transaction, so the success, the dependents it unlocks, their task_eligible notifications and any
+// Workflow completion commit together or not at all. The evaluation runs nowhere else, so a success
+// committed without it would leave the dependents Pending for good. If the update matches 0 rows,
+// the Lease was lost: it rolls back without evaluating and returns rejected, with the rollback
+// error if the rollback failed. Any other error rolls back and returns failed, any rollback error
+// joined; the Task stays Claimed and is retried once its Lease expires. Bad arguments and an ended
+// ctx fail before any Datastore call; attemptCount is only validated. Errors never contain the
+// Lease token or the result.
+func commitSuccess(ctx context.Context, ds commitDatastore, l lease, attemptCount int, resultJSON string) (outcome commitOutcome, err error) {
+	const state = task.StateSucceeded
+	if inputErr := validateCommitInput(ds, l, attemptCount); inputErr != nil {
+		return commitFailed, inputErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return commitFailed, wrapCommitError(ctx, state, "context", ctxErr)
+	}
+
+	tx, err := ds.BeginTx(ctx, nil)
+	if err != nil {
+		return commitFailed, wrapCommitError(ctx, state, "begin", err)
+	}
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		if rbErr := db.RollbackUnlessDone(tx); rbErr != nil {
+			err = errors.Join(err, wrapCommitError(ctx, state, "rollback", rbErr))
+		}
+	}()
+
+	result, err := tx.ExecContext(ctx, successCommitStatement, resultJSON, l.taskID, l.token, l.workerIdentity)
+	if err != nil {
+		return commitFailed, wrapCommitError(ctx, state, "update", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return commitFailed, wrapCommitError(ctx, state, "rows affected", err)
+	}
+	if n == 0 {
+		finished = true
+		if rbErr := db.RollbackUnlessDone(tx); rbErr != nil {
+			return commitRejected, wrapCommitError(ctx, state, "rollback", rbErr)
+		}
+		return commitRejected, nil
+	}
+	if n != 1 {
+		return checkMatchedRows(ctx, state, n)
+	}
+	return finishSuccess(ctx, tx, l.taskID, &finished)
 }
 
-// commitTerminal writes Failed for l's Task in one statement, with the same outcomes as
-// commitSuccess. It sends no notification, since a Failed Task can't be claimed, and leaves
-// dependents and the Workflow to S-22. attemptCount is only validated.
+// finishSuccess runs the DAG evaluation and commits, once the success update has matched exactly
+// one row. An evaluation error returns with *finished still false, so commitSuccess's deferred
+// rollback undoes the success. As in finishRetry, *finished is set just before Commit, not after:
+// Commit ends the transaction even when it fails, leaving nothing to roll back.
+func finishSuccess(ctx context.Context, tx *sql.Tx, taskID string, finished *bool) (commitOutcome, error) {
+	const state = task.StateSucceeded
+	// The counts are unused: commit logging doesn't report them. Tests read them.
+	if _, err := evaluateOnSuccess(ctx, tx, taskID); err != nil {
+		return commitFailed, wrapCommitError(ctx, state, "evaluate", err)
+	}
+	*finished = true
+	if err := tx.Commit(); err != nil {
+		return commitFailed, wrapCommitError(ctx, state, "commit", err)
+	}
+	return commitCommitted, nil
+}
+
+// commitTerminal marks l's Task Failed in one statement, outside a transaction, returning committed
+// (1 row), rejected (0 rows: Lease lost) or failed, like the other commits. It sends no
+// notification because a Failed Task can't be claimed, and it doesn't yet fail dependents or the
+// Workflow: that cascade (TDD §7) is S-22's. attemptCount is only validated.
 func commitTerminal(ctx context.Context, ds commitDatastore, l lease, attemptCount int) (commitOutcome, error) {
 	return execSingleCommit(ctx, ds, l, attemptCount, task.StateFailed,
 		terminalCommitStatement, l.taskID, l.token, l.workerIdentity)
 }
 
-// execSingleCommit is the shared body of commitSuccess and commitTerminal: validate, check ctx, run
-// query once outside a transaction, and classify the matched rows. state labels errors.
+// execSingleCommit does commitTerminal's work: validate, fail fast on an ended ctx, run query once
+// outside a transaction and map the matched-row count to an outcome. state only labels errors.
 func execSingleCommit(ctx context.Context, ds commitDatastore, l lease, attemptCount int, state task.State,
 	query string, args ...any,
 ) (commitOutcome, error) {
@@ -412,10 +474,11 @@ func (d *Daemon) runCommit(ctx context.Context, claimed claimedTask, path commit
 }
 
 // logCommit logs one commit: at most one warning, then always the msgTaskCommit debug entry with
-// the outcome and, unless skipped, the target state. A rejection warns, adding the redacted error
-// only if the retry's rollback failed. A failure warns with the redacted error unless ctx, the
-// attempt context, was cancelled by the drain bound. Payload, result and Lease token are never
-// logged.
+// the outcome and, unless skipped, the target state. A rejection warns, with the redacted error
+// only when a success or retry transaction's rollback also failed. A failure warns with the
+// redacted error unless the drain bound cancelled ctx, the attempt context: that is an expected
+// shutdown. A commit-bound timeout doesn't end ctx, so it still warns. The payload, result and
+// Lease token are never logged.
 func (d *Daemon) logCommit(ctx context.Context, claimed claimedTask, path commitPath, outcome commitOutcome, err error) {
 	state := string(path.targetState())
 	taskAttrs := []any{

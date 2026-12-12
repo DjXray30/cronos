@@ -68,6 +68,15 @@ func (h *commitHarness) commitStatements() []recordedStatement {
 	return out
 }
 
+// recordedQueries returns each statement's query, in order.
+func recordedQueries(stmts []recordedStatement) []string {
+	out := make([]string, len(stmts))
+	for i, s := range stmts {
+		out[i] = s.query
+	}
+	return out
+}
+
 // commitEntries returns every "worker task commit" entry.
 func commitEntries(logs *logStore) []recordedEntry {
 	var out []recordedEntry
@@ -166,7 +175,7 @@ func TestCommitWiring_PathPerOutcome(t *testing.T) {
 		state   task.State
 		begins  int
 	}{
-		{"200 commits Succeeded", reply(http.StatusOK, "ok"), 1, []string{successCommitStatement}, task.StateSucceeded, 0},
+		{"200 commits Succeeded", reply(http.StatusOK, "ok"), 1, successTransactionStatements, task.StateSucceeded, 1},
 		{
 			"404 at attempt 1 retries", reply(http.StatusNotFound, "no"), 1,
 			[]string{retryCommitStatement, notifyEligibleStatement},
@@ -243,9 +252,9 @@ func TestCommitWiring_CommitAfterHeartbeatStops(t *testing.T) {
 	<-attemptReturned
 	stopAndRequireNil(t, cancel, result)
 
-	h.assertPoolDisciplineWithCommit(t, successCommitStatement)
+	h.assertPoolDisciplineWithCommit(t, successTransactionStatements...)
 	stmts := h.heartbeatConn.recorded()
-	if len(stmts) != 3 || stmts[0].query != renewalStatement || stmts[1].query != renewalStatement {
+	if len(stmts) != 6 || stmts[0].query != renewalStatement || stmts[1].query != renewalStatement {
 		t.Fatalf("Heartbeat pool statements %d, want 2 renewals then the commit", len(stmts))
 	}
 	mu.Lock()
@@ -485,8 +494,8 @@ func TestCommitWiring_StopDuringExecutionCommits(t *testing.T) {
 	if err := <-result; err != nil {
 		t.Fatalf("Run() = %v, want nil", err)
 	}
-	if stmts := h.commitStatements(); len(stmts) != 1 || stmts[0].query != successCommitStatement {
-		t.Errorf("commit statements %+v, want the success commit", stmts)
+	if got := recordedQueries(h.commitStatements()); !slices.Equal(got, successTransactionStatements) {
+		t.Errorf("commit statements %q, want the success transaction", got)
 	}
 	assertSingleCommitEntry(t, h.td.logs, commitCommitted, task.StateSucceeded)
 }
@@ -515,8 +524,8 @@ func TestCommitWiring_FailedCommitNotRetried(t *testing.T) {
 	if entries[0].attrs["outcome"] != any(string(commitFailed)) || entries[1].attrs["outcome"] != any(string(commitCommitted)) {
 		t.Errorf("commit entries %+v, want failed then committed", entries)
 	}
-	if n := len(h.commitStatements()); n != 2 {
-		t.Errorf("%d commit statements, want 2 (one per claimed Task)", n)
+	if n := len(h.commitStatements()); n != 5 {
+		t.Errorf("%d commit statements, want 5 (the failed update, then the committed success transaction)", n)
 	}
 }
 
@@ -714,4 +723,132 @@ func TestCommitWiring_ClaimAttemptRejectsNonPositiveMaxAttempts(t *testing.T) {
 			t.Errorf("Main pool received %d statements, want 0", n)
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// TC-134: the success transaction, including its DAG evaluation, runs under the commit bound and
+// the drain bound, only on the Heartbeat pool, with S-18's log entries unchanged (021/FR-007,
+// FR-008, FR-011).
+// ---------------------------------------------------------------------------
+
+// blockInStatement answers every commit statement with one row, except query, which blocks until
+// its context ends and then fails.
+func blockInStatement(query string) func(int, string) commitResponse {
+	return func(_ int, q string) commitResponse {
+		if q != query {
+			return commitResponse{rowsAffected: 1}
+		}
+		return commitResponse{err: errCommitFakeUnrelated, hook: func(ctx context.Context) { <-ctx.Done() }}
+	}
+}
+
+func TestCommitWiring_SuccessBoundExpiresDuringEvaluation(t *testing.T) {
+	for i, step := range evaluationSteps {
+		t.Run(step, func(t *testing.T) {
+			h := newCommitHarness(t, wiringWebhookPayload, alwaysReply(reply(http.StatusOK, "ok")))
+			h.heartbeatConn.setCommitRespond(blockInStatement(evaluationStatements[i]))
+			attemptReturned := h.wrapAttempt()
+			cancel, result := h.start(t)
+			h.commitBounds.waitCreated(t, 1)
+			h.heartbeatConn.changed.waitUntil(t, func() bool { return len(h.commitStatements()) == i+2 })
+			h.commitBounds.expire(0)
+			<-attemptReturned
+			stopAndRequireNil(t, cancel, result)
+
+			if got := recordedQueries(h.commitStatements()); !slices.Equal(got, successTransactionStatements[:i+2]) {
+				t.Errorf("commit statements %q, want %q", got, successTransactionStatements[:i+2])
+			}
+			if n := h.td.logs.countMessage(msgCommitFailed); n != 1 {
+				t.Fatalf("%d %q warnings, want 1", n, msgCommitFailed)
+			}
+			warning := h.td.logs.waitForMessage(t, msgCommitFailed)
+			assertCommitWarning(t, warning, msgCommitFailed, true)
+			s, _ := warning.attrs["error"].(string)
+			if !strings.Contains(s, "context deadline exceeded") || !strings.Contains(s, "evaluate: worker: DAG evaluation: "+step) {
+				t.Errorf("warning error %q, want the %s step and context deadline exceeded", s, step)
+			}
+			assertSingleCommitEntry(t, h.td.logs, commitFailed, task.StateSucceeded)
+			if c := h.heartbeatConn.counts(); c.begins != 1 || c.commits != 0 {
+				t.Errorf("begins/commits = %d/%d, want 1/0", c.begins, c.commits)
+			}
+			if !h.commitBounds.allReleased() {
+				t.Error("commit bound not released")
+			}
+		})
+	}
+}
+
+func TestCommitWiring_DrainDuringEvaluation(t *testing.T) {
+	for i, step := range evaluationSteps {
+		t.Run(step, func(t *testing.T) {
+			h := newCommitHarness(t, wiringWebhookPayload, alwaysReply(reply(http.StatusOK, "ok")))
+			h.heartbeatConn.setCommitRespond(blockInStatement(evaluationStatements[i]))
+			cancel, result := h.start(t)
+			h.heartbeatConn.changed.waitUntil(t, func() bool { return len(h.commitStatements()) == i+2 })
+			cancel()
+			<-h.td.drain.created
+			h.td.drain.fire()
+			assertDeadlineError(t, <-result)
+
+			if n := h.td.logs.countMessage(msgCommitFailed); n != 0 {
+				t.Errorf("%d %q warnings on the drain's own cancellation, want 0", n, msgCommitFailed)
+			}
+			assertSingleCommitEntry(t, h.td.logs, commitFailed, task.StateSucceeded)
+			if c := h.heartbeatConn.counts(); c.commits != 0 {
+				t.Errorf("commits = %d, want 0", c.commits)
+			}
+		})
+	}
+}
+
+func TestCommitWiring_SuccessTransactionOnHeartbeatPool(t *testing.T) {
+	h := newCommitHarness(t, wiringWebhookPayload, alwaysReply(reply(http.StatusOK, "ok")))
+	h.runOnce(t)
+
+	claims := 0
+	for _, s := range h.mainConn.recorded() {
+		if s.query != claimStatement {
+			t.Errorf("Main pool received %q, want only claimStatement", s.query)
+			continue
+		}
+		claims++
+	}
+	// Each claim is its own Main-pool transaction; the success transaction adds none there.
+	if c := h.mainConn.counts(); c.begins != claims {
+		t.Errorf("Main pool begins = %d, want %d (one per claim, none for the commit)", c.begins, claims)
+	}
+	if got := recordedQueries(h.commitStatements()); !slices.Equal(got, successTransactionStatements) {
+		t.Errorf("Heartbeat pool commit statements %q, want %q", got, successTransactionStatements)
+	}
+	if c := h.heartbeatConn.counts(); c.begins != 1 || c.commits != 1 || c.rollbacks != 0 {
+		t.Errorf("Heartbeat begins/commits/rollbacks = %d/%d/%d, want 1/1/0", c.begins, c.commits, c.rollbacks)
+	}
+	assertSingleCommitEntry(t, h.td.logs, commitCommitted, task.StateSucceeded)
+}
+
+func TestCommitWiring_SuccessRejectedRollbackRedacted(t *testing.T) {
+	const secretDSN = "postgres://u:s3cr%40pw@db.invalid/cronos"
+	h := newCommitHarness(t, wiringWebhookPayload, alwaysReply(reply(http.StatusOK, "ok")))
+	h.td.d.cfg.DatabaseURL = secretDSN
+	h.heartbeatConn.setCommitRespond(func(int, string) commitResponse { return commitResponse{rowsAffected: 0} })
+	h.heartbeatConn.mu.Lock()
+	h.heartbeatConn.rollbackErr = fmt.Errorf("%w: dial %s", errCommitFakeRollback, secretDSN)
+	h.heartbeatConn.mu.Unlock()
+	h.runOnce(t)
+
+	if got := recordedQueries(h.commitStatements()); !slices.Equal(got, []string{successCommitStatement}) {
+		t.Errorf("commit statements %q, want only the success update", got)
+	}
+	if c := h.heartbeatConn.counts(); c.begins != 1 || c.commits != 0 || c.rollbacks != 1 {
+		t.Errorf("begins/commits/rollbacks = %d/%d/%d, want 1/0/1", c.begins, c.commits, c.rollbacks)
+	}
+	if n := h.td.logs.countMessage(msgCommitRejected); n != 1 {
+		t.Fatalf("%d %q warnings, want 1", n, msgCommitRejected)
+	}
+	warning := h.td.logs.waitForMessage(t, msgCommitRejected)
+	assertCommitWarning(t, warning, msgCommitRejected, true)
+	if s, _ := warning.attrs["error"].(string); !strings.Contains(s, "[REDACTED]") || strings.Contains(s, "s3cr") {
+		t.Errorf("warning error %q, want the rollback error redacted", s)
+	}
+	assertSingleCommitEntry(t, h.td.logs, commitRejected, task.StateSucceeded)
 }

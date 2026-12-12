@@ -163,7 +163,7 @@ func TestExecutionWiring_ProductionStepExecutesClaimedTask(t *testing.T) {
 		t.Errorf("Main pool received %d statements, want only the claim", n)
 	}
 	stopAndRequireNil(t, cancel, result)
-	h.assertPoolDisciplineWithCommit(t, successCommitStatement)
+	h.assertPoolDisciplineWithCommit(t, successTransactionStatements...)
 }
 
 func TestExecutionWiring_LogEntryPerOutcome(t *testing.T) {

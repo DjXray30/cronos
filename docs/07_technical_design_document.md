@@ -89,6 +89,8 @@ WHERE id = (SELECT workflow_id FROM tasks WHERE id = $2)
 COMMIT;
 ```
 
+**Execution note (S-21).** The Worker runs this block as S-18's success commit followed by three statements, all in one read-committed transaction on the Heartbeat pool: a Workflow lock, `SELECT id FROM workflows WHERE id = (SELECT workflow_id FROM tasks WHERE id = $1) FOR NO KEY UPDATE`; then steps 2 and 3 above. In those three statements the Task id is `$1`, because the result payload is no longer a parameter. The lock is the one addition. Without it, two success commits in the same Workflow can each read the other's Task as unfinished, because their `NOT EXISTS` checks read without locking. Neither would then unlock a shared dependent or complete the Workflow, and nothing would ever revisit them. With it, the evaluations of one Workflow run one at a time, and the later one sees the earlier one's success. Locks are taken in this order: the committed Task's row, then its Workflow row, then the dependents' rows. Any later statement that writes these rows (S-22) must follow the same order. If the success update matches 0 rows (Lease lost), the transaction is rolled back and none of the three statements runs. See `specs/021-dag-evaluator-success/spec.md` FR-001 to FR-010.
+
 **Correctness Argument:**
 By translating the DAG edges into a flat relational counter system, the state transitions are computed incrementally. The ACID transaction guarantees that the success of a prerequisite and the unlock of its dependents occur atomically. If the transaction crashes midway, the database rolls back, preventing dangling state inconsistencies.
 

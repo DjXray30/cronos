@@ -417,6 +417,13 @@ type claimDaemonIntegration struct {
 func newClaimDaemonIntegration(t *testing.T) *claimDaemonIntegration {
 	t.Helper()
 	urls, sqlDB := newClaimTestDatabase(t)
+	return newClaimDaemonOn(t, urls, sqlDB)
+}
+
+// newClaimDaemonOn is newClaimDaemonIntegration on an existing migrated database, so several
+// Daemons can share one.
+func newClaimDaemonOn(t *testing.T, urls listenerTestURLs, sqlDB *sql.DB) *claimDaemonIntegration {
+	t.Helper()
 	pools, err := db.Open(t.Context(), &config.Config{DatabaseURL: urls.pool, DBMaxOpenConns: 2})
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
