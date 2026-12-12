@@ -565,6 +565,7 @@ func TestCommitIntegration_DaemonSkipsAfterLeaseLoss(t *testing.T) {
 		<-release // ignores the request context, so the answer arrives after the Lease is lost
 		return http.StatusOK, "late"
 	}))
+	f.d.newReaperTicker = nil
 	stop := f.start(t)
 	t.Cleanup(releaseReceiver)
 	f.ticker.fire()

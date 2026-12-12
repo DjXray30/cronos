@@ -148,7 +148,7 @@ func validateClaimInput(ds claimDatastore, workerIdentity string, leaseTTLSecond
 // wrapClaimError prefixes err with "worker: claim: <step>:" and, once ctx has ended, adds ctx.Err()
 // to the chain, since database/sql may report sql.ErrTxDone instead of the context error.
 func wrapClaimError(ctx context.Context, step string, err error) error {
-	return fmt.Errorf("worker: claim: %s: %w", step, db.JoinContextError(ctx, err))
+	return wrapStepError(ctx, "claim", step, err)
 }
 
 // newWorkerIdentity returns "<host name>-<suffix>". The suffix, crypto/rand.Text() (26 base32

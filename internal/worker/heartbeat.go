@@ -8,8 +8,6 @@ import (
 	"log/slog"
 	"math"
 	"time"
-
-	"cronos/internal/db"
 )
 
 // renewalStatement is TDD §4's Lease Renewal, unchanged apart from whitespace and the trailing ';'
@@ -116,7 +114,7 @@ func validateRenewalInput(ds renewalDatastore, l lease, leaseTTLSeconds int) err
 // wrapRenewalError prefixes err with "worker: renewal: <step>:" and, once ctx has ended, joins
 // ctx.Err(), so a timeout or cancellation stays matchable even if the driver reports another error.
 func wrapRenewalError(ctx context.Context, step string, err error) error {
-	return fmt.Errorf("worker: renewal: %s: %w", step, db.JoinContextError(ctx, err))
+	return wrapStepError(ctx, "renewal", step, err)
 }
 
 // heartbeatIntervalError returns nil, or an ErrInvalidDependency naming the broken rule: the
@@ -137,10 +135,10 @@ func heartbeatIntervalError(scope string, intervalSeconds, leaseTTLSeconds int) 
 	}
 }
 
-// heartbeatInterval converts a positive seconds setting to a Duration, saturating at
-// math.MaxInt64 instead of overflowing to a negative value that would make time.NewTicker panic.
-// Despite the name, it also converts LEASE_TTL_SECONDS for the commit bound. Callers reject
-// non-positive values first.
+// heartbeatInterval converts a positive seconds setting to a Duration, saturating at math.MaxInt64
+// instead of overflowing to a negative value that would make time.NewTicker panic. Despite the
+// name, it also converts LEASE_TTL_SECONDS for the commit bound and REAPER_INTERVAL_SECONDS for the
+// Active Reaper. Callers reject non-positive values first.
 func heartbeatInterval(seconds int) time.Duration {
 	if int64(seconds) > math.MaxInt64/int64(time.Second) {
 		return time.Duration(math.MaxInt64)

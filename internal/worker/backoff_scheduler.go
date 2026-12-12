@@ -13,8 +13,6 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
-
-	"cronos/internal/db"
 )
 
 const (
@@ -79,7 +77,7 @@ func scanBackoffResumption(ctx context.Context, ds backoffScanDatastore) (notifi
 // joins ctx.Err(), because a driver may report a cancelled query with an error that does not wrap
 // it; that keeps a bound timeout or stop matchable with errors.Is.
 func wrapBackoffScanError(ctx context.Context, step string, err error) error {
-	return fmt.Errorf("worker: backoff scan: %s: %w", step, db.JoinContextError(ctx, err))
+	return wrapStepError(ctx, "backoff scan", step, err)
 }
 
 // backoffScanClass is the outcome of one finished scan. It alone decides the log entries

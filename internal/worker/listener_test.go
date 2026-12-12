@@ -329,6 +329,7 @@ func newListenerTestDaemonURL(t *testing.T, pools *db.Pools, connString string, 
 	td.d.onWake = td.rec.wakeHandler()
 	td.d.onSweep = td.rec.sweepHandler()
 	td.d.newBackoffScanTicker = nil
+	td.d.newReaperTicker = nil
 	l := &listenerTestDaemon{
 		testDaemon: td,
 		connector:  newFakeListenConnector(steps...),

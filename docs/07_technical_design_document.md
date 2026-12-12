@@ -158,6 +158,8 @@ WHERE id IN (SELECT id FROM expired_tasks);
 SELECT pg_notify('task_eligible', id::text) FROM expired_tasks;
 ```
 
+**Execution note (S-20):** The Worker runs this query as the single statement pinned in `specs/020-active-reaper/spec.md` (020/FR-002). PostgreSQL makes a `WITH` name visible only within its own statement, so the `pg_notify` statement above cannot read `expired_tasks`. The `UPDATE` therefore becomes a second `WITH` item, `reaped_tasks`, that returns the changed ids, and `pg_notify` reads those. Every predicate, the ordering, the locking clause, the limit and the `SET` list are unchanged, and the notifications are delivered only if the statement commits.
+
 **Justification:** Lazy expiration on read requires the worker's pull query to hunt for `expires_at < NOW()`. However, mixing new tasks with expired tasks complicates the retry/backoff logic (as expired tasks should technically undergo a backoff penalty). By using an active reaper, the system guarantees a distinct state transition from `Claimed` back to `Eligible` or `Failed`, ensuring all telemetry and state-machine rules trigger predictably. 
 **Clock-Skew Tolerance:** Both the renewal and the reaper queries rely exclusively on `NOW()`, which is evaluated on the PostgreSQL server. Because workers never assert their local time, distributed clock-drift across worker nodes is rendered irrelevant.
 

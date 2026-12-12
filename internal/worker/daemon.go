@@ -1,14 +1,17 @@
-// Package worker implements the Worker Daemon, which claims, executes and commits Tasks one at a
+// Package worker implements the Worker Daemon, which claims, executes and commits one Task at a
 // time. A Daemon goes through Init, Run and Shutdown once each and cannot be restarted.
 //
 // During Run, a task_eligible notification or a fallback sweep tick starts a claim attempt, and
-// attempts never overlap. Each claims at most one Eligible Task on the Main pool and executes its
-// webhook while renewing the Lease on the Heartbeat pool. Once the heartbeat stops, the result is
-// committed on the Heartbeat pool, but only if the Lease is still this Worker's by the Datastore's
-// clock. A stop wins over pending events, and a running attempt gets SHUTDOWN_TIMEOUT_SECONDS before
-// its context is cancelled. Alongside the loop, the BackoffScheduler notifies task_eligible once a
-// second for every Eligible Task whose retry backoff has elapsed, so retries need not wait for a
-// sweep.
+// attempts never overlap. An attempt claims at most one Eligible Task on the Main pool, then runs
+// its webhook while renewing the Lease on the Heartbeat pool. The result is committed on the
+// Heartbeat pool only if the Lease is still this Worker's by the Datastore's clock. Keeping
+// renewals and commits on their own pool means claim traffic cannot starve them. A stop wins over
+// pending events; a running attempt gets SHUTDOWN_TIMEOUT_SECONDS before its context is cancelled.
+//
+// Two goroutines run beside the loop. The BackoffScheduler notifies task_eligible once a second for
+// each Eligible Task whose retry backoff has elapsed. The Active Reaper, every
+// REAPER_INTERVAL_SECONDS, returns Claimed Tasks with lapsed Leases to Eligible and notifies
+// task_eligible for each, so a dead Worker's Tasks are claimed again without waiting for a sweep.
 package worker
 
 import (
@@ -188,15 +191,31 @@ type Daemon struct {
 	// returned CancelFunc before logging every scan, whatever the outcome.
 	withBackoffScanBound func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 
+	// reaperInterval is the Active Reaper's tick period: REAPER_INTERVAL_SECONDS, converted by Init
+	// with saturation. Only runActiveReaper reads it.
+	reaperInterval time.Duration
+	// newReaperTicker creates the Active Reaper's tick source. New sets a real ticker, which keeps
+	// at most one missed tick. Tests replace it to fire ticks by hand, or set it to nil before Run
+	// to disable the reaper: no goroutine, ticker or step.
+	newReaperTicker func(time.Duration) timerSource
+	// reapExpired runs one reap step under ctx, which the caller has already bounded, and returns
+	// how many Tasks it reaped. New sets it to reapOnMainPool; tests replace or wrap it to script,
+	// block or observe steps.
+	reapExpired func(ctx context.Context) (reaped int64, err error)
+	// withReapStepBound derives the bounded context for one reap step. New sets it to
+	// context.WithTimeout; tests replace it to expire the bound on demand. runReapPass calls the
+	// returned CancelFunc as soon as the step returns, whatever the outcome.
+	withReapStepBound func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
+
 	liveGoroutines atomic.Int32
 }
 
 // New returns an Uninitialized Daemon with every test seam at its production default: the pgx
-// listener feeding wake, real tickers and drain timer, context.WithTimeout for the renewal, commit
-// and scan bounds, claimOneTask for wakes and sweeps, executeClaimedTask with the real webhook
-// sender, and the BackoffScheduler enabled on scanBackoffOnMainPool. The Worker identity is the host
-// name plus random text. Reading the host name is New's only I/O; Init supplies dependencies and Run
-// connects.
+// listener feeding wake, real tickers and drain timer, context.WithTimeout for the renewal, commit,
+// backoff-scan and reap-step bounds, claimOneTask for wakes and sweeps, executeClaimedTask with the
+// real webhook sender, and the BackoffScheduler and Active Reaper enabled on the Main pool. Tests
+// change seams after New and before Run. The Worker identity is the host name plus random text;
+// reading the host name is New's only I/O. Init supplies dependencies and Run connects.
 func New() *Daemon {
 	wakeSignals := make(chan struct{}, 1)
 	d := &Daemon{
@@ -215,6 +234,9 @@ func New() *Daemon {
 		newBackoffScanTicker: newStdTicker,
 		withBackoffScanBound: context.WithTimeout,
 
+		newReaperTicker:   newStdTicker,
+		withReapStepBound: context.WithTimeout,
+
 		listener: &listener{
 			wake:          wakeSignals,
 			connect:       connectPgxListener,
@@ -230,6 +252,7 @@ func New() *Daemon {
 	d.attemptClaim = d.claimOneTask
 	d.handleClaimedTask = d.executeClaimedTask
 	d.scanBackoff = d.scanBackoffOnMainPool
+	d.reapExpired = d.reapOnMainPool
 	return d
 }
 
@@ -414,6 +437,7 @@ func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger) 
 	d.pools = pools
 	d.logger = logger
 	d.sweepInterval = time.Duration(cfg.ListenFallbackSweepSeconds) * time.Second
+	d.reaperInterval = heartbeatInterval(cfg.ReaperIntervalSeconds)
 	d.shutdownTimeout = time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second
 	d.state = stateInitialized
 	return nil
@@ -421,11 +445,11 @@ func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger) 
 
 // validateDependencies returns the first failed check as an ErrInvalidDependency naming the
 // dependency, in this order: config, sweep interval, shutdown timeout, pools, Main, Heartbeat,
-// logger, DATABASE_URL, Lease TTL, heartbeat interval, MAX_TASK_ATTEMPTS. Add new checks at the
-// end so existing failures keep their order and text. Some checks repeat config.Load's because a
-// Config can be built by hand: a non-positive interval panics time.NewTicker, and a blank
-// DATABASE_URL lets the driver fall back to environment and local-socket defaults. Pools are
-// nil-checked, not dialled.
+// logger, DATABASE_URL, Lease TTL, heartbeat interval, MAX_TASK_ATTEMPTS, REAPER_INTERVAL_SECONDS.
+// Append new checks so existing failures keep their order and text. Some checks repeat
+// config.Load's because a Config can be built by hand: a non-positive interval panics
+// time.NewTicker, and a blank DATABASE_URL lets the driver fall back to environment and
+// local-socket defaults. Pools are nil-checked, not dialled.
 func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logger) error {
 	switch {
 	case cfg == nil:
@@ -453,7 +477,14 @@ func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logg
 		if err := heartbeatIntervalError("", cfg.HeartbeatIntervalSeconds, cfg.LeaseTTLSeconds); err != nil {
 			return err
 		}
-		return maxTaskAttemptsError("", cfg.MaxTaskAttempts)
+		if err := maxTaskAttemptsError("", cfg.MaxTaskAttempts); err != nil {
+			return err
+		}
+		if cfg.ReaperIntervalSeconds <= 0 {
+			return fmt.Errorf("%w: REAPER_INTERVAL_SECONDS must be greater than 0 (got %d)",
+				ErrInvalidDependency, cfg.ReaperIntervalSeconds)
+		}
+		return nil
 	}
 }
 
@@ -542,16 +573,15 @@ func (d *Daemon) recordedOutcome() error {
 }
 
 // runLoop alternates an idle wait (nextEvent) and a busy wait (awaitHandler) until stop. An idle
-// stop returns nil without creating a drain timer; a busy stop drains. Handlers run on a context
-// built from WithoutCancel(rootCtx), so SIGTERM does not cancel them; only the drain bound or
-// runLoop's return does.
+// stop returns nil without a drain timer; a busy stop drains. Handlers run on a context derived
+// from WithoutCancel(rootCtx), so SIGTERM does not cancel them; only the drain bound or runLoop's
+// return does.
 //
-// After "worker loop started", the listener and then the BackoffScheduler start, each on its own
-// child of rootCtx, so root cancellation reaches them directly. A Shutdown reaches them when the loop
-// observes the stop: both stop paths cancel both without waiting, so on a busy stop neither eats into
-// the drain bound, and on an idle stop the listener's close does not wait behind a scan in flight.
-// Deferred waits, scheduler first, make sure both have exited (the scheduler's ticker stopped)
-// before "worker loop stopped" is logged and Run returns.
+// After "worker loop started", the listener, BackoffScheduler and Active Reaper each start on their
+// own child of rootCtx, so root cancellation reaches them directly. On either stop path runLoop
+// also cancels all three without waiting. That covers a Shutdown, and keeps them from eating the
+// drain bound or holding up the listener's close behind a scan or reap step. Deferred waits ensure
+// all three have exited, tickers stopped, before "worker loop stopped" is logged.
 func (d *Daemon) runLoop(rootCtx context.Context) error {
 	ticker := d.newSweepTicker(d.sweepInterval)
 	defer ticker.Stop()
@@ -568,6 +598,9 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 	schedulerCtx, stopScheduler := context.WithCancel(rootCtx)
 	schedulerDone := d.startBackoffScheduler(schedulerCtx)
 	defer func() { stopScheduler(); <-schedulerDone }()
+	reaperCtx, stopReaper := context.WithCancel(rootCtx)
+	reaperDone := d.startActiveReaper(reaperCtx)
+	defer func() { stopReaper(); <-reaperDone }()
 
 	sources := eventSources{wake: d.wake, tick: ticker.C()}
 	for {
@@ -576,6 +609,7 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
 			stopListener()
 			stopScheduler()
+			stopReaper()
 			return nil
 		}
 		handlerDone := d.startGoroutine(handlerCtx, handler)
@@ -583,6 +617,7 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
 			stopListener()
 			stopScheduler()
+			stopReaper()
 			return d.drain(handlerDone, cancelHandler)
 		}
 	}
@@ -665,11 +700,11 @@ func (d *Daemon) nextEvent(rootCtx context.Context, sources *eventSources) (even
 	}
 }
 
-// startGoroutine runs run on a new goroutine and returns a channel closed when it returns. It starts
-// the event handlers (so the loop can still see a stop while one runs), the listener and the
-// BackoffScheduler. It must stay the package's only go statement (TestDaemon_GoroutineCreationSites
-// enforces this) so liveGoroutines counts every goroutine; start new ones here. The counter drops
-// before done closes, so it reads 0 once Run has returned.
+// startGoroutine runs run on a new goroutine and returns a channel closed when it returns. Event
+// handlers (so the loop can still see a stop while one runs), the listener, the BackoffScheduler
+// and the Active Reaper all start here. It must stay the package's only go statement
+// (TestDaemon_GoroutineCreationSites enforces this) so liveGoroutines counts every goroutine. The
+// counter drops before done closes, so it reads 0 once Run has returned.
 func (d *Daemon) startGoroutine(ctx context.Context, run func(context.Context)) <-chan struct{} {
 	done := make(chan struct{})
 	d.liveGoroutines.Add(1)

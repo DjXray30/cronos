@@ -160,6 +160,7 @@ func newListenerIntegration(t *testing.T) *listenerIntegration {
 	f.d.onWake = func(context.Context) { f.wakes.Add(1) }
 	f.d.onSweep = func(context.Context) {}
 	f.d.newBackoffScanTicker = nil
+	f.d.newReaperTicker = nil
 	cfg := validConfig()
 	cfg.DatabaseURL = urls.listen
 	if err = f.d.Init(cfg, pools, logger); err != nil {

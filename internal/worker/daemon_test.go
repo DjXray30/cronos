@@ -234,6 +234,7 @@ func validConfig() *config.Config {
 		ListenFallbackSweepSeconds: 30, ShutdownTimeoutSeconds: 15,
 		DatabaseURL: "postgres://worker-test.invalid/cronos", LeaseTTLSeconds: 30,
 		HeartbeatIntervalSeconds: 10, MaxTaskAttempts: 3,
+		ReaperIntervalSeconds: 1,
 	}
 }
 
@@ -325,6 +326,7 @@ func newUninitTestDaemon(t *testing.T) *testDaemon {
 	td.d.onWake = td.rec.wakeHandler()
 	td.d.onSweep = td.rec.sweepHandler()
 	td.d.newBackoffScanTicker = nil
+	td.d.newReaperTicker = nil
 	return td
 }
 
@@ -472,6 +474,20 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 		}(), pools, logger, "LEASE_TTL_SECONDS must be greater than 0 (got 0)"},
 		{"max task attempts zero", func() *config.Config { c := validConfig(); c.MaxTaskAttempts = 0; return c }(), pools, logger, "MAX_TASK_ATTEMPTS must be greater than 0 (got 0)"},
 		{"max task attempts negative", func() *config.Config { c := validConfig(); c.MaxTaskAttempts = -1; return c }(), pools, logger, "MAX_TASK_ATTEMPTS must be greater than 0 (got -1)"},
+		{"reaper interval zero", func() *config.Config { c := validConfig(); c.ReaperIntervalSeconds = 0; return c }(), pools, logger, "REAPER_INTERVAL_SECONDS must be greater than 0 (got 0)"},
+		{"reaper interval negative", func() *config.Config { c := validConfig(); c.ReaperIntervalSeconds = -1; return c }(), pools, logger, "REAPER_INTERVAL_SECONDS must be greater than 0 (got -1)"},
+		{"max task attempts before reaper interval zero", func() *config.Config {
+			c := validConfig()
+			c.MaxTaskAttempts = 0
+			c.ReaperIntervalSeconds = 0
+			return c
+		}(), pools, logger, "MAX_TASK_ATTEMPTS must be greater than 0 (got 0)"},
+		{"max task attempts before reaper interval negative", func() *config.Config {
+			c := validConfig()
+			c.MaxTaskAttempts = 0
+			c.ReaperIntervalSeconds = -1
+			return c
+		}(), pools, logger, "MAX_TASK_ATTEMPTS must be greater than 0 (got 0)"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
