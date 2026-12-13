@@ -60,14 +60,6 @@ func requireWorkflowSucceededBetween(ctx context.Context, t *testing.T, sqlDB *s
 	}
 }
 
-// ageWorkflow moves wf's updated_at one hour into the Datastore's past, so any write advances it.
-func ageWorkflow(ctx context.Context, t *testing.T, sqlDB *sql.DB, wf string) {
-	t.Helper()
-	if _, err := sqlDB.ExecContext(ctx, "UPDATE workflows SET updated_at = NOW() - INTERVAL '1 hour' WHERE id = $1", wf); err != nil {
-		t.Fatalf("age workflow: %v", err)
-	}
-}
-
 // commitTimed commits l's success and returns the Datastore's NOW() just before and just after.
 func commitTimed(ctx context.Context, t *testing.T, sqlDB *sql.DB, l lease) (t0, t1 string) {
 	t.Helper()
@@ -186,23 +178,39 @@ type raceResult struct {
 // session i, waits until both are waiting on the lock, releases it and returns both results.
 func commitSuccessesTogether(t *testing.T, sqlDB *sql.DB, race lockRace, wf string, leases []lease) []raceResult {
 	t.Helper()
+	commits := make([]func(ctx context.Context, ds commitDatastore) (commitOutcome, error), len(leases))
+	for i, l := range leases {
+		commits[i] = func(ctx context.Context, ds commitDatastore) (commitOutcome, error) {
+			return commitSuccess(ctx, ds, l, 1, testResultSuccess)
+		}
+	}
+	return commitTogetherAtLock(t, sqlDB, race, wf, commits...)
+}
+
+// commitTogetherAtLock holds wf's lock, starts commits[i] on race's session i, each under
+// dagCommitGuard, waits until all are waiting on the lock, releases it and returns their results.
+// Every commit's update has then run before any evaluation, the widest race window.
+func commitTogetherAtLock(t *testing.T, sqlDB *sql.DB, race lockRace, wf string,
+	commits ...func(ctx context.Context, ds commitDatastore) (commitOutcome, error),
+) []raceResult {
+	t.Helper()
 	ctx := t.Context()
 	release := holdWorkflowLock(ctx, t, sqlDB, wf)
-	results := make([]raceResult, len(leases))
+	results := make([]raceResult, len(commits))
 	var wg sync.WaitGroup
 	// If awaitLockWaiters fails the test, these run in LIFO order before t.Cleanup: release the
 	// lock so the commits can finish, then wait for them.
 	defer wg.Wait()
 	defer release()
-	for i, l := range leases {
+	for i, commit := range commits {
 		wg.Go(func() {
 			commitCtx, cancel := context.WithTimeout(ctx, dagCommitGuard)
 			defer cancel()
-			outcome, err := commitSuccess(commitCtx, race.conns[i], l, 1, testResultSuccess)
+			outcome, err := commit(commitCtx, race.conns[i])
 			results[i] = raceResult{outcome, err}
 		})
 	}
-	awaitLockWaiters(t, sqlDB, race.pids, len(leases))
+	awaitLockWaiters(t, sqlDB, race.pids, len(commits))
 	release()
 	wg.Wait()
 	return results

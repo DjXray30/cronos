@@ -166,12 +166,14 @@ func (tx renewalFakeTx) Rollback() error {
 	return tx.c.rollbackErr
 }
 
-// isCommitStatement reports whether query is one of the four commit statements or one of the three
-// DAG evaluation statements the success transaction runs.
+// isCommitStatement reports whether query is one of the four commit statements, one of the three
+// DAG evaluation statements the success transaction runs, or one of the two further failure
+// evaluation statements the terminal transaction runs.
 func isCommitStatement(query string) bool {
 	switch query {
 	case successCommitStatement, retryCommitStatement, notifyEligibleStatement, terminalCommitStatement,
-		workflowLockStatement, eligibilityStatement, workflowCompletionStatement:
+		workflowLockStatement, eligibilityStatement, workflowCompletionStatement,
+		failureCascadeStatement, workflowFailureStatement:
 		return true
 	default:
 		return false

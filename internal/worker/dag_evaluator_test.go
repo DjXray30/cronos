@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -380,6 +381,287 @@ func TestEvaluateOnSuccess_DriverErrorAfterContextEnds(t *testing.T) {
 			script[i] = evalFakeStep{err: errEvalFakeStatement, hook: cancel}
 			fake := &evalFake{script: script}
 			_, err := evaluateOnSuccess(ctx, fake, evalTestTaskID)
+			if !errors.Is(err, errEvalFakeStatement) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want match for both the driver error and context.Canceled", err)
+			}
+			if prefix := "worker: DAG evaluation: " + step + ": "; !strings.HasPrefix(err.Error(), prefix) {
+				t.Fatalf("error %q does not start with %q", err, prefix)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// TC-140: the failure evaluation's statements match 022/FR-002 to FR-004, TDD §7 and TDD §6, and
+// take only the Task id. TC-141: the failure evaluation's sequence, row counts, failures, input
+// checks and context handling.
+// ---------------------------------------------------------------------------
+
+// failureEvaluationStatements is the 022/FR-001 order.
+var failureEvaluationStatements = []string{workflowLockStatement, failureCascadeStatement, workflowFailureStatement}
+
+// failureEvaluationSteps names each failure statement's step in error text, in 022/FR-001 order.
+var failureEvaluationSteps = []string{"workflow lock", "cascade", "workflow failure"}
+
+// The 022 spec's FR-003 and FR-004 blocks, copied from specs/022-dag-failure-cascade/spec.md.
+const (
+	specFailureCascadeStatement = `WITH RECURSIVE cascade_tasks AS (
+    SELECT dependent_id AS id FROM task_edges WHERE prereq_id = $1
+    UNION
+    SELECT e.dependent_id FROM task_edges e
+    INNER JOIN cascade_tasks ct ON e.prereq_id = ct.id
+)
+UPDATE tasks
+SET state = 'Failed'
+WHERE id IN (SELECT id FROM cascade_tasks) AND state IN ('Pending', 'Eligible')`
+
+	specWorkflowFailureStatement = `UPDATE workflows SET status = 'Failed', updated_at = NOW()
+WHERE id = (SELECT workflow_id FROM tasks WHERE id = $1)`
+)
+
+func TestEvaluateOnFailure_StatementsMatchSpecAndTDD(t *testing.T) {
+	// Against the spec only whitespace may differ, so neither side goes through normalizeStatement,
+	// which would also drop a trailing ';'.
+	for _, tc := range []struct {
+		name, constant, spec string
+	}{
+		{"cascade (FR-003)", failureCascadeStatement, specFailureCascadeStatement},
+		{"workflow failure (FR-004)", workflowFailureStatement, specWorkflowFailureStatement},
+	} {
+		t.Run("spec/"+tc.name, func(t *testing.T) {
+			if got, want := collapseWhitespace(tc.constant), collapseWhitespace(tc.spec); got != want {
+				t.Fatalf("statement differs from spec (whitespace collapsed)\n got: %s\nwant: %s", got, want)
+			}
+		})
+	}
+
+	t.Run("tdd/cascade (TDD §7)", func(t *testing.T) {
+		const tddPredicate, narrowed = "state != 'Failed'", "state IN ('Pending', 'Eligible')"
+		tdd := normalizeStatement(tddFencedBlock(t, tddSection(t, "## 7. Strict Failure Cascading Rule"), "sql"))
+		if n := strings.Count(tdd, tddPredicate); n != 1 {
+			t.Fatalf("TDD §7 contains %q %d times, want 1", tddPredicate, n)
+		}
+		want := strings.Replace(tdd, tddPredicate, narrowed, 1)
+		if got := collapseWhitespace(failureCascadeStatement); got != want {
+			t.Fatalf("statement differs from TDD §7 (whitespace collapsed, predicate narrowed)\n got: %s\nwant: %s", got, want)
+		}
+	})
+
+	t.Run("tdd/workflow failure (TDD §6)", func(t *testing.T) {
+		goBlock := tddFencedBlock(t, tddSection(t, "## 6. Retry, Backoff Policy, and Poison-Task Handling"), "go")
+		want := normalizeStatement(tddBacktickString(t, goBlock, "UPDATE workflows SET status = 'Failed'"))
+		if got := collapseWhitespace(workflowFailureStatement); got != want {
+			t.Fatalf("statement differs from TDD §6 (whitespace collapsed)\n got: %s\nwant: %s", got, want)
+		}
+	})
+}
+
+func TestEvaluateOnFailure_TaskIDOnlyArgument(t *testing.T) {
+	fake := &evalFake{script: []evalFakeStep{{rowsAffected: 1}, {rowsAffected: 0}, {rowsAffected: 1}}}
+	if _, err := evaluateOnFailure(t.Context(), fake, evalTestTaskID); err != nil {
+		t.Fatalf("evaluateOnFailure() error = %v", err)
+	}
+	calls := fake.recorded()
+	if len(calls) != len(failureEvaluationStatements) {
+		t.Fatalf("calls = %d, want %d", len(calls), len(failureEvaluationStatements))
+	}
+	// 022/FR-002 is 021/FR-002's statement: the very constant TC-131 compares with the 021 spec.
+	if calls[0].query != workflowLockStatement {
+		t.Fatalf("first query = %q, want workflowLockStatement", calls[0].query)
+	}
+	for i, c := range calls {
+		if want := []any{evalTestTaskID}; !reflect.DeepEqual(c.args, want) {
+			t.Fatalf("call %d (%s) args = %#v, want %#v", i, failureEvaluationSteps[i], c.args, want)
+		}
+	}
+}
+
+func TestEvaluateOnFailure_Sequence(t *testing.T) {
+	fake := &evalFake{script: []evalFakeStep{{rowsAffected: 1}, {rowsAffected: 4}, {rowsAffected: 1}}}
+	got, err := evaluateOnFailure(t.Context(), fake, evalTestTaskID)
+	if err != nil {
+		t.Fatalf("evaluateOnFailure() error = %v", err)
+	}
+	if got != 4 {
+		t.Fatalf("cascaded = %d, want 4", got)
+	}
+	if queries := fake.queries(); !reflect.DeepEqual(queries, failureEvaluationStatements) {
+		t.Fatalf("queries:\n%q\nwant:\n%q", queries, failureEvaluationStatements)
+	}
+}
+
+func TestEvaluateOnFailure_RowCounts(t *testing.T) {
+	for _, cascaded := range []int64{0, 1, 5} {
+		t.Run("valid cascade "+strconv.FormatInt(cascaded, 10), func(t *testing.T) {
+			fake := &evalFake{script: []evalFakeStep{{rowsAffected: 1}, {rowsAffected: cascaded}, {rowsAffected: 1}}}
+			got, err := evaluateOnFailure(t.Context(), fake, evalTestTaskID)
+			if err != nil {
+				t.Fatalf("error = %v", err)
+			}
+			if got != cascaded {
+				t.Fatalf("cascaded = %d, want %d", got, cascaded)
+			}
+		})
+	}
+	invalid := []struct {
+		name   string
+		script []evalFakeStep
+		step   string
+	}{
+		{"lock 0", []evalFakeStep{{rowsAffected: 0}}, "workflow lock"},
+		{"lock 2", []evalFakeStep{{rowsAffected: 2}}, "workflow lock"},
+		{"cascade -1", []evalFakeStep{{rowsAffected: 1}, {rowsAffected: -1}}, "cascade"},
+		{"workflow failure 0", []evalFakeStep{{rowsAffected: 1}, {rowsAffected: 1}, {rowsAffected: 0}}, "workflow failure"},
+		{"workflow failure 2", []evalFakeStep{{rowsAffected: 1}, {rowsAffected: 1}, {rowsAffected: 2}}, "workflow failure"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &evalFake{script: tc.script}
+			got, err := evaluateOnFailure(t.Context(), fake, evalTestTaskID)
+			if !errors.Is(err, errUnexpectedEvaluationRowCount) {
+				t.Fatalf("error = %v, want errUnexpectedEvaluationRowCount", err)
+			}
+			if prefix := "worker: DAG evaluation: " + tc.step + " rows affected: "; !strings.HasPrefix(err.Error(), prefix) {
+				t.Fatalf("error %q does not start with %q", err, prefix)
+			}
+			if got != 0 {
+				t.Fatalf("cascaded = %d, want 0", got)
+			}
+			if calls := len(fake.recorded()); calls != len(tc.script) {
+				t.Fatalf("calls = %d, want %d", calls, len(tc.script))
+			}
+		})
+	}
+}
+
+func TestEvaluateOnFailure_StatementFailures(t *testing.T) {
+	for i, step := range failureEvaluationSteps {
+		for _, kind := range []struct {
+			name     string
+			answer   evalFakeStep
+			injected error
+			prefix   string
+		}{
+			{"statement error", evalFakeStep{err: errEvalFakeStatement}, errEvalFakeStatement, step + ": "},
+			{
+				"rows affected error",
+				evalFakeStep{rowsAffected: 1, rowsAffectedErr: errEvalFakeRowsAffected},
+				errEvalFakeRowsAffected,
+				step + " rows affected: ",
+			},
+		} {
+			t.Run(step+"/"+kind.name, func(t *testing.T) {
+				script := make([]evalFakeStep, i+1)
+				for j := range i {
+					script[j] = evalFakeStep{rowsAffected: 1}
+				}
+				script[i] = kind.answer
+				fake := &evalFake{script: script}
+				got, err := evaluateOnFailure(t.Context(), fake, evalTestTaskID)
+				if !errors.Is(err, kind.injected) {
+					t.Fatalf("error = %v, want match for %v", err, kind.injected)
+				}
+				if errors.Is(err, errUnexpectedEvaluationRowCount) {
+					t.Fatalf("error %v matches errUnexpectedEvaluationRowCount", err)
+				}
+				if prefix := "worker: DAG evaluation: " + kind.prefix; !strings.HasPrefix(err.Error(), prefix) {
+					t.Fatalf("error %q does not start with %q", err, prefix)
+				}
+				if got != 0 {
+					t.Fatalf("cascaded = %d, want 0", got)
+				}
+				if queries := fake.queries(); !reflect.DeepEqual(queries, failureEvaluationStatements[:i+1]) {
+					t.Fatalf("queries:\n%q\nwant:\n%q", queries, failureEvaluationStatements[:i+1])
+				}
+			})
+		}
+	}
+}
+
+func TestEvaluateOnFailure_RejectsInvalidInput(t *testing.T) {
+	cases := []struct {
+		name    string
+		nilDS   bool
+		ctx     func(t *testing.T) context.Context
+		wantMsg string
+	}{
+		{"nil Datastore and empty id", true, func(t *testing.T) context.Context { t.Helper(); return t.Context() }, "Datastore handle is nil"},
+		{"empty id", false, func(t *testing.T) context.Context { t.Helper(); return t.Context() }, "Task id is empty"},
+		{"empty id with ended context", false, func(*testing.T) context.Context { return cancelledContext() }, "Task id is empty"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &evalFake{}
+			var ds evaluationDatastore = fake
+			if tc.nilDS {
+				ds = nil
+			}
+			got, err := evaluateOnFailure(tc.ctx(t), ds, "")
+			if !errors.Is(err, errInvalidEvaluationInput) {
+				t.Fatalf("error = %v, want errInvalidEvaluationInput", err)
+			}
+			if want := "worker: DAG evaluation: invalid input: " + tc.wantMsg; err.Error() != want {
+				t.Fatalf("error = %q, want %q", err, want)
+			}
+			if errors.Is(err, context.Canceled) {
+				t.Fatalf("error %v matches context.Canceled; the input check must run first", err)
+			}
+			if got != 0 {
+				t.Fatalf("cascaded = %d, want 0", got)
+			}
+			if calls := len(fake.recorded()); calls != 0 {
+				t.Fatalf("calls = %d, want 0", calls)
+			}
+		})
+	}
+}
+
+func TestEvaluateOnFailure_ContextAlreadyDone(t *testing.T) {
+	expired := func(t *testing.T) context.Context {
+		t.Helper()
+		ctx, cancel := context.WithDeadline(t.Context(), time.Unix(0, 0))
+		t.Cleanup(cancel)
+		return ctx
+	}
+	for _, tc := range []struct {
+		name string
+		ctx  func(t *testing.T) context.Context
+		want error
+	}{
+		{"cancelled", func(*testing.T) context.Context { return cancelledContext() }, context.Canceled},
+		{"deadline exceeded", expired, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &evalFake{}
+			got, err := evaluateOnFailure(tc.ctx(t), fake, evalTestTaskID)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want match for %v", err, tc.want)
+			}
+			if prefix := "worker: DAG evaluation: context: "; !strings.HasPrefix(err.Error(), prefix) {
+				t.Fatalf("error %q does not start with %q", err, prefix)
+			}
+			if got != 0 {
+				t.Fatalf("cascaded = %d, want 0", got)
+			}
+			if calls := len(fake.recorded()); calls != 0 {
+				t.Fatalf("calls = %d, want 0", calls)
+			}
+		})
+	}
+}
+
+func TestEvaluateOnFailure_DriverErrorAfterContextEnds(t *testing.T) {
+	for i, step := range failureEvaluationSteps {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			script := make([]evalFakeStep, i+1)
+			for j := range i {
+				script[j] = evalFakeStep{rowsAffected: 1}
+			}
+			script[i] = evalFakeStep{err: errEvalFakeStatement, hook: cancel}
+			fake := &evalFake{script: script}
+			_, err := evaluateOnFailure(ctx, fake, evalTestTaskID)
 			if !errors.Is(err, errEvalFakeStatement) || !errors.Is(err, context.Canceled) {
 				t.Fatalf("error = %v, want match for both the driver error and context.Canceled", err)
 			}

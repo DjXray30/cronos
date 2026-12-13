@@ -111,6 +111,14 @@ func requireOnlyStateBecameEligible(ctx context.Context, t *testing.T, sqlDB *sq
 	}
 }
 
+// ageWorkflow moves wf's updated_at one hour into the Datastore's past, so any write advances it.
+func ageWorkflow(ctx context.Context, t *testing.T, sqlDB *sql.DB, wf string) {
+	t.Helper()
+	if _, err := sqlDB.ExecContext(ctx, "UPDATE workflows SET updated_at = NOW() - INTERVAL '1 hour' WHERE id = $1", wf); err != nil {
+		t.Fatalf("age workflow: %v", err)
+	}
+}
+
 // requireWorkflowUnchanged fails unless wf still equals before.
 func requireWorkflowUnchanged(ctx context.Context, t *testing.T, sqlDB *sql.DB, before workflowRow) {
 	t.Helper()

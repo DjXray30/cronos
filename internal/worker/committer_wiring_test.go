@@ -183,8 +183,8 @@ func TestCommitWiring_PathPerOutcome(t *testing.T) {
 		},
 		{
 			"404 at the last attempt fails terminally", reply(http.StatusNotFound, "no"), 3,
-			[]string{terminalCommitStatement},
-			task.StateFailed, 0,
+			terminalTransactionStatements,
+			task.StateFailed, 1,
 		},
 		{
 			"500 on every try retries", reply(http.StatusInternalServerError, "down"), 1,
@@ -851,4 +851,144 @@ func TestCommitWiring_SuccessRejectedRollbackRedacted(t *testing.T) {
 		t.Errorf("warning error %q, want the rollback error redacted", s)
 	}
 	assertSingleCommitEntry(t, h.td.logs, commitRejected, task.StateSucceeded)
+}
+
+// ---------------------------------------------------------------------------
+// TC-143: the terminal transaction, including its failure evaluation, runs under the commit bound
+// and the drain bound, only on the Heartbeat pool, with S-18's log entries unchanged (022/FR-007,
+// FR-008, FR-011).
+// ---------------------------------------------------------------------------
+
+// terminalAttempt is the post-claim attempt count at which a failed execution commits terminally
+// under the test Daemon's MAX_TASK_ATTEMPTS.
+const terminalAttempt = 3
+
+// newTerminalCommitHarness is a commit harness whose claims return the Task at its last attempt and
+// whose receiver answers 404, so every execution commits terminally.
+func newTerminalCommitHarness(t *testing.T) *commitHarness {
+	t.Helper()
+	return newCommitHarness(t, wiringWebhookPayload, alwaysReply(reply(http.StatusNotFound, "no"))).
+		withClaimedAttempt(terminalAttempt)
+}
+
+// assertSingleTerminalEntry requires exactly one commit entry, for task-1 on workflow-1 at the
+// terminal attempt, with outcome and state Failed.
+func assertSingleTerminalEntry(t *testing.T, logs *logStore, outcome commitOutcome) {
+	t.Helper()
+	entries := commitEntries(logs)
+	if len(entries) != 1 {
+		t.Fatalf("commit entries = %+v, want exactly one", entries)
+	}
+	assertCommitEntry(t, entries[0], terminalAttempt, outcome, task.StateFailed)
+}
+
+func TestCommitWiring_TerminalBoundExpiresDuringEvaluation(t *testing.T) {
+	for i, step := range failureEvaluationSteps {
+		t.Run(step, func(t *testing.T) {
+			h := newTerminalCommitHarness(t)
+			h.heartbeatConn.setCommitRespond(blockInStatement(failureEvaluationStatements[i]))
+			attemptReturned := h.wrapAttempt()
+			cancel, result := h.start(t)
+			h.commitBounds.waitCreated(t, 1)
+			h.heartbeatConn.changed.waitUntil(t, func() bool { return len(h.commitStatements()) == i+2 })
+			h.commitBounds.expire(0)
+			<-attemptReturned
+			stopAndRequireNil(t, cancel, result)
+
+			if got := recordedQueries(h.commitStatements()); !slices.Equal(got, terminalTransactionStatements[:i+2]) {
+				t.Errorf("commit statements %q, want %q", got, terminalTransactionStatements[:i+2])
+			}
+			if n := h.td.logs.countMessage(msgCommitFailed); n != 1 {
+				t.Fatalf("%d %q warnings, want 1", n, msgCommitFailed)
+			}
+			warning := h.td.logs.waitForMessage(t, msgCommitFailed)
+			assertCommitWarning(t, warning, msgCommitFailed, true)
+			s, _ := warning.attrs["error"].(string)
+			if !strings.Contains(s, "context deadline exceeded") || !strings.Contains(s, "evaluate: worker: DAG evaluation: "+step) {
+				t.Errorf("warning error %q, want the %s step and context deadline exceeded", s, step)
+			}
+			assertSingleTerminalEntry(t, h.td.logs, commitFailed)
+			if c := h.heartbeatConn.counts(); c.begins != 1 || c.commits != 0 {
+				t.Errorf("begins/commits = %d/%d, want 1/0", c.begins, c.commits)
+			}
+			if !h.commitBounds.allReleased() {
+				t.Error("commit bound not released")
+			}
+		})
+	}
+}
+
+func TestCommitWiring_TerminalDrainDuringEvaluation(t *testing.T) {
+	for i, step := range failureEvaluationSteps {
+		t.Run(step, func(t *testing.T) {
+			h := newTerminalCommitHarness(t)
+			h.heartbeatConn.setCommitRespond(blockInStatement(failureEvaluationStatements[i]))
+			cancel, result := h.start(t)
+			h.heartbeatConn.changed.waitUntil(t, func() bool { return len(h.commitStatements()) == i+2 })
+			cancel()
+			<-h.td.drain.created
+			h.td.drain.fire()
+			assertDeadlineError(t, <-result)
+
+			if n := h.td.logs.countMessage(msgCommitFailed); n != 0 {
+				t.Errorf("%d %q warnings on the drain's own cancellation, want 0", n, msgCommitFailed)
+			}
+			assertSingleTerminalEntry(t, h.td.logs, commitFailed)
+			if c := h.heartbeatConn.counts(); c.commits != 0 {
+				t.Errorf("commits = %d, want 0", c.commits)
+			}
+		})
+	}
+}
+
+func TestCommitWiring_TerminalTransactionOnHeartbeatPool(t *testing.T) {
+	h := newTerminalCommitHarness(t)
+	h.runOnce(t)
+
+	claims := 0
+	for _, s := range h.mainConn.recorded() {
+		if s.query != claimStatement {
+			t.Errorf("Main pool received %q, want only claimStatement", s.query)
+			continue
+		}
+		claims++
+	}
+	// Each claim is its own Main-pool transaction; the terminal transaction adds none there.
+	if c := h.mainConn.counts(); c.begins != claims {
+		t.Errorf("Main pool begins = %d, want %d (one per claim, none for the commit)", c.begins, claims)
+	}
+	if got := recordedQueries(h.commitStatements()); !slices.Equal(got, terminalTransactionStatements) {
+		t.Errorf("Heartbeat pool commit statements %q, want %q", got, terminalTransactionStatements)
+	}
+	if c := h.heartbeatConn.counts(); c.begins != 1 || c.commits != 1 || c.rollbacks != 0 {
+		t.Errorf("Heartbeat begins/commits/rollbacks = %d/%d/%d, want 1/1/0", c.begins, c.commits, c.rollbacks)
+	}
+	assertSingleTerminalEntry(t, h.td.logs, commitCommitted)
+}
+
+func TestCommitWiring_TerminalRejectedRollbackRedacted(t *testing.T) {
+	const secretDSN = "postgres://u:s3cr%40pw@db.invalid/cronos"
+	h := newTerminalCommitHarness(t)
+	h.td.d.cfg.DatabaseURL = secretDSN
+	h.heartbeatConn.setCommitRespond(func(int, string) commitResponse { return commitResponse{rowsAffected: 0} })
+	h.heartbeatConn.mu.Lock()
+	h.heartbeatConn.rollbackErr = fmt.Errorf("%w: dial %s", errCommitFakeRollback, secretDSN)
+	h.heartbeatConn.mu.Unlock()
+	h.runOnce(t)
+
+	if got := recordedQueries(h.commitStatements()); !slices.Equal(got, []string{terminalCommitStatement}) {
+		t.Errorf("commit statements %q, want only the terminal update", got)
+	}
+	if c := h.heartbeatConn.counts(); c.begins != 1 || c.commits != 0 || c.rollbacks != 1 {
+		t.Errorf("begins/commits/rollbacks = %d/%d/%d, want 1/0/1", c.begins, c.commits, c.rollbacks)
+	}
+	if n := h.td.logs.countMessage(msgCommitRejected); n != 1 {
+		t.Fatalf("%d %q warnings, want 1", n, msgCommitRejected)
+	}
+	warning := h.td.logs.waitForMessage(t, msgCommitRejected)
+	assertCommitWarning(t, warning, msgCommitRejected, true)
+	if s, _ := warning.attrs["error"].(string); !strings.Contains(s, "[REDACTED]") || strings.Contains(s, "s3cr") {
+		t.Errorf("warning error %q, want the rollback error redacted", s)
+	}
+	assertSingleTerminalEntry(t, h.td.logs, commitRejected)
 }

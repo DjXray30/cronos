@@ -380,7 +380,7 @@ func TestCommitIntegration_TerminalRowNoNotification(t *testing.T) {
 	if _, err := sqlDB.ExecContext(ctx, "INSERT INTO task_edges (prereq_id, dependent_id) VALUES ($1, $2)", poisoned, dependent); err != nil {
 		t.Fatalf("insert task edge: %v", err)
 	}
-	statusBefore, dependentBefore := readWorkflowStatus(ctx, t, sqlDB, wf), readTask(ctx, t, sqlDB, dependent)
+	dependentBefore := readTask(ctx, t, sqlDB, dependent)
 	identity := testIdentity()
 	claimed, ok, err := claimTask(ctx, sqlDB, identity, 30)
 	if err != nil || !ok || claimed.id != poisoned || claimed.attemptCount != 3 {
@@ -403,11 +403,15 @@ func TestCommitIntegration_TerminalRowNoNotification(t *testing.T) {
 		t.Fatalf("terminal commit changed another column:\n before %+v\n after  %+v", before, after)
 	}
 	requireNotifications(ctx, t, listen, sqlDB)
-	if got := readTask(ctx, t, sqlDB, dependent); got != dependentBefore {
-		t.Fatalf("dependent Task changed:\n before %+v\n after  %+v", dependentBefore, got)
+	// Since S-22 the terminal commit cascades: the dependent is Failed with only state changed, and
+	// the Workflow is Failed (022/FR-003, FR-004, FR-007).
+	wantDependent := dependentBefore
+	wantDependent.state = string(task.StateFailed)
+	if got := readTask(ctx, t, sqlDB, dependent); got != wantDependent {
+		t.Fatalf("dependent Task:\n got  %+v\n want %+v (only state changed to Failed)", got, wantDependent)
 	}
-	if got := readWorkflowStatus(ctx, t, sqlDB, wf); got != statusBefore {
-		t.Fatalf("Workflow status %q, want unchanged %q", got, statusBefore)
+	if got := readWorkflowStatus(ctx, t, sqlDB, wf); got != "Failed" {
+		t.Fatalf("Workflow status %q, want Failed", got)
 	}
 	if got, ok, err := claimTask(ctx, sqlDB, testIdentity(), 30); err != nil || ok {
 		t.Fatalf("claimTask() after the terminal commit = (%q, %v, %v), want nothing claimed", got.id, ok, err)

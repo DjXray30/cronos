@@ -217,7 +217,7 @@ func HandleTaskFailure(taskID string, token string, workerID string, currentAtte
 }
 ```
 
-**Commit scope (S-18):** The `CascadeFailure` call and the Workflow-failure `UPDATE` in the poison branch belong to S-22 (failure cascading), not to the commit, which writes only the poison-Task `UPDATE`.
+**Commit scope (S-18):** The `CascadeFailure` call and the Workflow-failure `UPDATE` in the poison branch belong to S-22 (failure cascading), not to the commit, which writes only the poison-Task `UPDATE`. Since S-22, the terminal commit runs as one transaction holding the poison-Task `UPDATE`, the Workflow lock, the cascade and the Workflow-failure `UPDATE`; see the §7 execution note.
 
 **Distinction:** A task that has never been attempted will sit in `Pending` or `Eligible` with `attempt_count = 0`. Repeated failures increment the `attempt_count`. A poison task is cleanly identified as reaching the terminal `Failed` state exclusively via `attempt_count >= MAX_TASK_ATTEMPTS`, avoiding infinite retry loops while preserving the task's exact failure telemetry.
 
@@ -248,6 +248,8 @@ UPDATE tasks
 SET state = 'Failed'
 WHERE id IN (SELECT id FROM cascade_tasks) AND state != 'Failed';
 ```
+
+**Execution note (S-22).** The Worker runs this statement inside S-18's terminal commit, in one read-committed transaction on the Heartbeat pool: the poison-Task `UPDATE` (§6); then, if it matched exactly one row, the Workflow lock from §2's S-21 note; then this statement; then §6's Workflow-failure `UPDATE`. Locks are taken in §2's order: the committed Task's row, then its Workflow row, then the dependents' rows. The state predicate is narrowed from `state != 'Failed'` to `state IN ('Pending', 'Eligible')`, so a `Claimed` dependent (whose Lease belongs to another Worker) or a `Succeeded` one (terminal) is never overwritten; the traversal is unchanged, so their own dependents are still reached. Under the system's own transitions every dependent of a terminally failed Task is `Pending` or already `Failed`, so both predicates write the same rows. If the poison-Task `UPDATE` matches 0 rows (Lease lost), the transaction is rolled back and nothing cascades. See `specs/022-dag-failure-cascade/spec.md` FR-001 to FR-010.
 
 **Rule:** Failure cascades deterministically to all dependents, short-circuiting downstream execution. Conditional branching based on failure states is explicitly excluded from the MVP.
 
