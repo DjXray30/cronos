@@ -277,6 +277,8 @@ The Worker binary registers `SIGTERM` and `SIGINT` handlers via `signal.NotifyCo
 3. In-flight Task executions drain up to `SHUTDOWN_TIMEOUT_SECONDS`.
 4. The process exits cleanly.
 
+**S-23 execution note:** Step 2 is implemented as a *claim gate*. The Worker closes it in the same step in which its main loop observes the stop, before the drain bound starts. A claim attempt reads the gate twice: before its claim transaction begins (Read A), and after it begins, immediately before the claim statement (Read B). Read B is the single point at which a claim is ordered against the stop. An attempt that finds the gate closed claims nothing, rolls back any begun transaction and is logged with outcome `stopped`. A claim statement sent before the stop is observed (Read B found the gate open) completes, and its Task is executed, heartbeated and committed under the drain bound like any other in-flight Task. The process exits 0 when it was idle or the drain finished within `SHUTDOWN_TIMEOUT_SECONDS`. It exits non-zero when the bound expired: the in-flight execution is then cancelled and not committed, and its Task stays `Claimed` until its Lease expires and an Active Reaper returns it to `Eligible`.
+
 **Heartbeat-Derived Context:**
 Each Task payload execution receives a `context.Context` derived from the heartbeat loop. If a heartbeat fails (e.g., network partition, lease lost to reaper), the heartbeat goroutine calls `cancel()`, immediately propagating cancellation to the payload execution. This ensures a stale Worker cannot silently continue executing after losing its Lease.
 

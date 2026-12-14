@@ -207,15 +207,25 @@ type Daemon struct {
 	// returned CancelFunc as soon as the step returns, whatever the outcome.
 	withReapStepBound func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 
+	// claimGateClosed backs the claim gate, stored inverted so the zero value means open and New
+	// needs no setup. closeClaimGate sets it when the main loop observes the stop, or when Shutdown
+	// stops a Daemon that never ran; nothing clears it.
+	claimGateClosed atomic.Bool
+	// readClaimGate is how a claim attempt reads the gate at Read A and Read B. New sets it to
+	// claimGateIsOpen; tests wrap it to hold an attempt at either read while the stop is raised. If it
+	// is nil, the gate is read directly, so a hand-built Daemon is still gated.
+	readClaimGate func() bool
+
 	liveGoroutines atomic.Int32
 }
 
 // New returns an Uninitialized Daemon with every test seam at its production default: the pgx
 // listener feeding wake, real tickers and drain timer, context.WithTimeout for the renewal, commit,
 // backoff-scan and reap-step bounds, claimOneTask for wakes and sweeps, executeClaimedTask with the
-// real webhook sender, and the BackoffScheduler and Active Reaper enabled on the Main pool. Tests
-// change seams after New and before Run. The Worker identity is the host name plus random text;
-// reading the host name is New's only I/O. Init supplies dependencies and Run connects.
+// real webhook sender, the BackoffScheduler and Active Reaper on the Main pool, and an open claim
+// gate read through claimGateIsOpen. Tests replace seams after New and before Run. Its only I/O is
+// reading the host name for the Worker identity (host name plus random text); Init supplies
+// dependencies and Run connects.
 func New() *Daemon {
 	wakeSignals := make(chan struct{}, 1)
 	d := &Daemon{
@@ -253,6 +263,7 @@ func New() *Daemon {
 	d.handleClaimedTask = d.executeClaimedTask
 	d.scanBackoff = d.scanBackoffOnMainPool
 	d.reapExpired = d.reapOnMainPool
+	d.readClaimGate = d.claimGateIsOpen
 	return d
 }
 
@@ -274,6 +285,10 @@ const (
 	claimOutcomeNone claimOutcome = "none"
 	// claimOutcomeFailed: any error: missing dependency, invalid input, Datastore failure or cancellation.
 	claimOutcomeFailed claimOutcome = "failed"
+	// claimOutcomeStopped: the claim gate was closed at Read A or Read B, so no claim statement was
+	// sent and no Task changed. The Worker is stopping itself, so this is not an error: it never
+	// carries a Task and writes no warning.
+	claimOutcomeStopped claimOutcome = "stopped"
 )
 
 // claimOneTask is the production attemptClaim: claim at most one Task on the Main pool, log the
@@ -296,12 +311,14 @@ func (d *Daemon) claimOneTask(ctx context.Context, source triggerSource) {
 	}
 }
 
-// claimWithDaemonDependencies claims one Task with the Daemon's Main pool, Worker identity and
-// LEASE_TTL_SECONDS, and classifies the result as claimed, none or failed. It first repeats the
-// Init checks a claim depends on, so a Daemon that skipped Init can't claim a Task it would then
-// mishandle: a missing dependency, a heartbeat interval that would panic the ticker, or a
-// MAX_TASK_ATTEMPTS that makes the commit decision meaningless. These fail with no I/O, with
-// ctx.Err() joined once ctx has ended so a shutdown isn't reported as an unexpected failure.
+// claimWithDaemonDependencies claims at most one Task on the Main pool with the Worker identity and
+// LEASE_TTL_SECONDS, and classifies the result as claimed, none, stopped or failed. It first
+// repeats the Init checks a claim depends on (dependencies, a heartbeat interval the ticker
+// accepts, a usable MAX_TASK_ATTEMPTS), so a Daemon that skipped Init can't claim a Task it would
+// then mishandle. These checks do no I/O and run before the gate, so a broken Daemon reports failed
+// even during shutdown instead of hiding behind stopped; once ctx has ended, ctx.Err() is joined so
+// a cancellation isn't reported as an unexpected failure. The claim then runs through the claim
+// gate, read via readClaimGate (or directly if that is nil), and a closed gate yields stopped.
 func (d *Daemon) claimWithDaemonDependencies(ctx context.Context) (claimedTask, claimOutcome, error) {
 	if err := d.missingClaimDependency(); err != nil {
 		// err is already this package's ErrInvalidDependency error; JoinContextError adds only
@@ -316,8 +333,15 @@ func (d *Daemon) claimWithDaemonDependencies(ctx context.Context) (claimedTask, 
 		// As above: err is already our ErrInvalidDependency, so only ctx.Err() is joined.
 		return claimedTask{}, claimOutcomeFailed, db.JoinContextError(ctx, err) //nolint:wrapcheck // our ErrInvalidDependency; rewrapping would change its text
 	}
-	task, claimed, err := claimTask(ctx, d.pools.Main, d.workerIdentity, d.cfg.LeaseTTLSeconds)
+	gateOpen := d.readClaimGate
+	if gateOpen == nil {
+		gateOpen = d.claimGateIsOpen
+	}
+	gated := gatedClaimDatastore{ds: d.pools.Main, gateOpen: gateOpen}
+	task, claimed, err := claimTask(ctx, gated, d.workerIdentity, d.cfg.LeaseTTLSeconds)
 	switch {
+	case errors.Is(err, errClaimGateClosed):
+		return claimedTask{}, claimOutcomeStopped, nil
 	case err != nil:
 		return claimedTask{}, claimOutcomeFailed, err
 	case claimed:
@@ -522,16 +546,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 	return err
 }
 
-// Shutdown stops the Daemon and waits for the stop to finish. While Running, the first call raises
-// the stop signal and later calls only wait. ctx bounds this caller's wait, never the drain: it
-// returns Run's outcome (the same error value), or, if ctx ends first, an error wrapping ctx.Err()
-// while the stop continues under Run's own bound. Before Run it moves the Daemon straight to
-// Stopped and returns nil; once Stopped it returns the recorded outcome. Both ignore an expired ctx.
+// Shutdown stops the Daemon and waits for it to finish. While Running, the first call raises the
+// stop and every call waits. ctx bounds only this caller's wait, never the drain: Shutdown returns
+// Run's outcome (the same error value), or, if ctx ends first, an error wrapping ctx.Err() while
+// the drain continues under Run's own bound. Before Run, it closes the claim gate, moves straight
+// to Stopped and returns nil; once Stopped, it returns the recorded outcome. Neither checks ctx.
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	d.mu.Lock()
 	switch d.state {
 	case stateUninitialized, stateInitialized:
 		d.state = stateStopped
+		d.closeClaimGate()
 		close(d.done)
 		d.mu.Unlock()
 		return nil
@@ -572,16 +597,17 @@ func (d *Daemon) recordedOutcome() error {
 	return d.outcome
 }
 
-// runLoop alternates an idle wait (nextEvent) and a busy wait (awaitHandler) until stop. An idle
-// stop returns nil without a drain timer; a busy stop drains. Handlers run on a context derived
-// from WithoutCancel(rootCtx), so SIGTERM does not cancel them; only the drain bound or runLoop's
-// return does.
+// runLoop alternates an idle wait (nextEvent) and a busy wait (awaitHandler) until the stop. An
+// idle stop returns nil without a drain timer; a busy stop drains. Handlers run under
+// WithoutCancel(rootCtx), so SIGTERM does not cancel them; only the drain bound or runLoop's return
+// does. Each stop branch closes the claim gate first, before "worker stop signal observed" is
+// logged and the drain timer starts, so a claim attempt not yet past Read B sends no claim
+// statement.
 //
-// After "worker loop started", the listener, BackoffScheduler and Active Reaper each start on their
-// own child of rootCtx, so root cancellation reaches them directly. On either stop path runLoop
-// also cancels all three without waiting. That covers a Shutdown, and keeps them from eating the
-// drain bound or holding up the listener's close behind a scan or reap step. Deferred waits ensure
-// all three have exited, tickers stopped, before "worker loop stopped" is logged.
+// The listener, BackoffScheduler and Active Reaper start after "worker loop started", each on its
+// own child of rootCtx. Both stop paths also cancel them without waiting: Shutdown does not cancel
+// rootCtx, and a scan or reap step must not eat the drain bound or delay the listener's close.
+// Deferred waits make sure all three have exited before "worker loop stopped" is logged.
 func (d *Daemon) runLoop(rootCtx context.Context) error {
 	ticker := d.newSweepTicker(d.sweepInterval)
 	defer ticker.Stop()
@@ -606,6 +632,7 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 	for {
 		handler, ok := d.nextEvent(rootCtx, &sources)
 		if !ok {
+			d.closeClaimGate()
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
 			stopListener()
 			stopScheduler()
@@ -614,6 +641,7 @@ func (d *Daemon) runLoop(rootCtx context.Context) error {
 		}
 		handlerDone := d.startGoroutine(handlerCtx, handler)
 		if d.awaitHandler(rootCtx, handlerDone) {
+			d.closeClaimGate()
 			d.logger.InfoContext(rootCtx, "worker stop signal observed")
 			stopListener()
 			stopScheduler()
