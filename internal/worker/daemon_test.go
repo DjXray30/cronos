@@ -45,7 +45,8 @@ type logStore struct {
 }
 
 // onMessage arms a one-shot hook that runs synchronously inside Handle when an entry with msg is
-// recorded, after the entry is appended and outside the store lock.
+// recorded, outside the store lock and before the entry is appended, so no waiter sees the entry
+// before the hook has run.
 func (s *logStore) onMessage(msg string, hook func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -73,16 +74,21 @@ func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
 	})
 	s := h.store
 	s.mu.Lock()
-	s.entries = append(s.entries, recordedEntry{level: r.Level, msg: r.Message, attrs: attrs, ordered: ordered})
 	var hook func()
 	if s.hook != nil && s.hookMsg == r.Message {
 		hook, s.hook = s.hook, nil
 	}
 	s.mu.Unlock()
-	s.changed.notify()
+	// Run the hook before the entry is visible: a waiter can see an appended entry without a notify,
+	// so a test that waits for msg and then reads what the hook stored must not observe the entry
+	// first.
 	if hook != nil {
 		hook()
 	}
+	s.mu.Lock()
+	s.entries = append(s.entries, recordedEntry{level: r.Level, msg: r.Message, attrs: attrs, ordered: ordered})
+	s.mu.Unlock()
+	s.changed.notify()
 	return nil
 }
 

@@ -191,12 +191,12 @@ func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) h
 	}
 }
 
-// runHeartbeat renews hb's Lease once per interval, the first one interval after it starts. Missed
-// ticks don't pile up: the ticker buffers at most one, so a slow renewal leaves at most one due. The
-// first Lease loss or failure ends it without retry and cancels ctx with the matching cause. If ctx
-// ends first it returns at once and ignores any renewal in flight, so a cancelled renewal is never
-// reported as a failure. Each renewal records one lease renewal span, ended before runHeartbeat
-// cancels ctx.
+// runHeartbeat renews hb's Lease once per interval, starting one interval in. The ticker buffers at
+// most one tick, so slow renewals don't queue up. The first Lease loss or failure cancels ctx with
+// the matching cause and ends the heartbeat without retry. If ctx ends first it returns at once and
+// ignores any renewal in flight, so a cancellation is never reported as a failure. Each renewal
+// records one lease renewal span, ended before ctx is cancelled; endHeartbeat logs on that span's
+// context, so a loss or failure warning carries the renewal's span_id.
 func (d *Daemon) runHeartbeat(ctx context.Context, hb heartbeat) {
 	ticker := d.newHeartbeatTicker(hb.interval)
 	defer ticker.Stop()
@@ -217,12 +217,12 @@ func (d *Daemon) runHeartbeat(ctx context.Context, hb heartbeat) {
 		}
 		if err != nil {
 			d.endRenewalSpan(span, renewalFailed, err)
-			d.endHeartbeat(ctx, hb, fmt.Errorf("%w: %w", errHeartbeatFailed, err), err)
+			d.endHeartbeat(spanCtx, hb, fmt.Errorf("%w: %w", errHeartbeatFailed, err), err)
 			return
 		}
 		if !renewed {
 			d.endRenewalSpan(span, renewalLeaseLost, nil)
-			d.endHeartbeat(ctx, hb, errLeaseLost, nil)
+			d.endHeartbeat(spanCtx, hb, errLeaseLost, nil)
 			return
 		}
 		d.endRenewalSpan(span, renewalRenewed, nil)
@@ -238,12 +238,14 @@ func (d *Daemon) renewWithinBound(ctx context.Context, hb heartbeat) (bool, erro
 	return renewLease(renewalCtx, d.pools.Heartbeat, hb.lease, hb.leaseTTLSeconds)
 }
 
-// endHeartbeat cancels the heartbeat-derived context with cause and logs one warning, but only if
-// cause is the one recorded: when the step's return or a parent cancellation got there first,
-// nothing is logged, so the log always agrees with context.Cause. The check is by identity, not
-// errors.Is, because only the exact value proves this call won. The warning is "worker lease lost"
-// when renewErr is nil, otherwise "worker heartbeat failed" with renewErr redacted (not cause,
-// which repeats the prefix). The Lease token is never logged.
+// endHeartbeat cancels the heartbeat context with cause and logs one warning, but only if cause is
+// the one recorded. If the step's return or a parent cancellation got there first it logs nothing,
+// so the log always agrees with context.Cause. The check is by identity, not errors.Is, because
+// only the exact value proves this call won. The warning is "worker lease lost" when renewErr is
+// nil, otherwise "worker heartbeat failed" with renewErr redacted (cause would repeat the
+// errHeartbeatFailed prefix). The Lease token is never logged. ctx is the renewal span's context,
+// which adds only the span as a value: context.Cause still reads the heartbeat context, and the
+// warning carries the renewal's span_id.
 func (d *Daemon) endHeartbeat(ctx context.Context, hb heartbeat, cause, renewErr error) {
 	hb.cancel(cause)
 	if any(context.Cause(ctx)) != any(cause) {

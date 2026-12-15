@@ -18,6 +18,7 @@ import (
 	"cronos/internal/api"
 	"cronos/internal/config"
 	"cronos/internal/db"
+	"cronos/internal/logging"
 	"cronos/internal/tracing"
 	"cronos/internal/worker"
 	"cronos/internal/workflow"
@@ -56,13 +57,18 @@ func run(ctx context.Context, args []string, initDB func(context.Context, *confi
 		return flag.ErrHelp
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	slog.SetDefault(logger)
-
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("config load: %w", err)
 	}
+
+	// Install the configured logger as the default before tracing or either role starts: tracing's
+	// shutdown warning and every component log through slog.Default, so nothing logs unconfigured.
+	logger, err := logging.New(os.Stdout, cfg.LogLevel, cfg.LogFormat)
+	if err != nil {
+		return fmt.Errorf("logger init: %w", err)
+	}
+	slog.SetDefault(logger)
 
 	// Start tracing before the Datastore so its deferred Shutdown runs last, after the role's drain
 	// and pools.Close. The flush then covers a failed Datastore startup and every drained span.

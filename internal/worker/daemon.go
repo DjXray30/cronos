@@ -307,12 +307,15 @@ const (
 //   - write exactly one debug entry per attempt, with a source attribute (O-5);
 //   - record exactly one task claim span per attempt, timed to the attempt's real start and end;
 //   - treat wakes and sweeps the same.
+//
+// Only the claim entry carries the task claim span, and only for a claimed attempt; holding and
+// committing continue from ctx, under the Workflow root.
 func (d *Daemon) claimOneTask(ctx context.Context, source triggerSource) {
 	start := time.Now()
 	task, outcome, err := d.claimWithDaemonDependencies(ctx)
 	end := time.Now()
-	d.recordClaimSpan(ctx, source, outcome, task, err, start, end)
-	d.logClaimAttempt(ctx, source, outcome, task.id, err)
+	logCtx := d.recordClaimSpan(ctx, source, outcome, task, err, start, end)
+	d.logClaimAttempt(logCtx, source, outcome, task.id, err)
 	if outcome == claimOutcomeClaimed {
 		// The Task's spans join its Workflow's trace. WorkflowParent only adds a context value, so
 		// the attempt's cancellation, deadline and cause carry through unchanged.
@@ -405,14 +408,15 @@ func (d *Daemon) logClaimAttempt(ctx context.Context, source triggerSource, outc
 	d.logger.DebugContext(ctx, "worker claim attempt", attrs...)
 }
 
-// executeClaimedTask is the production handleClaimedTask: it runs task's webhook under the
-// heartbeat-derived ctx inside one webhook execution span, logs the result, and returns it with
-// true so claimOneTask commits it. It writes nothing to the Datastore itself.
+// executeClaimedTask is the production handleClaimedTask. It runs task's webhook on the
+// heartbeat-derived ctx, so a lost Lease cancels it, inside one webhook execution span, and logs
+// the result on that span. It returns true so claimOneTask commits the result; it writes nothing
+// to the Datastore itself.
 func (d *Daemon) executeClaimedTask(ctx context.Context, task claimedTask) (executionResult, bool) {
 	spanCtx, span := d.startExecutionSpan(ctx, task)
 	result := d.webhooks.execute(spanCtx, task, d.redactError)
 	d.endExecutionSpan(span, result)
-	d.logExecution(ctx, task, result)
+	d.logExecution(spanCtx, task, result)
 	return result, true
 }
 

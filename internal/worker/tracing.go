@@ -61,9 +61,14 @@ func (d *Daemon) taskAttributes(task claimedTask) []attribute.KeyValue {
 // end. A claimed span is a child of the Workflow's root; any other outcome starts its own trace and
 // carries no Task identifiers. Only failed sets error status, and not once the attempt context has
 // ended, since that is a shutdown.
+//
+// It returns the context to log the attempt on. For a claimed Task that is attemptCtx with the
+// claim span attached, so the entry carries the claim span's IDs. Otherwise it is attemptCtx
+// unchanged, so the entry stays uncorrelated even though the span roots a trace of its own. Only
+// a value is added, so cancellation, deadline and cause remain attemptCtx's.
 func (d *Daemon) recordClaimSpan(attemptCtx context.Context, source triggerSource, outcome claimOutcome,
 	task claimedTask, err error, start, end time.Time,
-) {
+) context.Context {
 	opts := []trace.SpanStartOption{trace.WithTimestamp(start)}
 	spanCtx := attemptCtx
 	var attrs []attribute.KeyValue
@@ -84,6 +89,10 @@ func (d *Daemon) recordClaimSpan(attemptCtx context.Context, source triggerSourc
 		span.SetStatus(codes.Error, d.redactError(err))
 	}
 	span.End(trace.WithTimestamp(end))
+	if outcome == claimOutcomeClaimed {
+		return trace.ContextWithSpan(attemptCtx, span)
+	}
+	return attemptCtx
 }
 
 // startRenewalSpan starts one "lease renewal" span on the heartbeat context. Every identifier is

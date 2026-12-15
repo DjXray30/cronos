@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"cronos/internal/db"
 	"cronos/internal/task"
 	"cronos/internal/tracing"
@@ -422,6 +424,9 @@ func maxTaskAttemptsError(scope string, maxTaskAttempts int) error {
 // SIGTERM doesn't cancel (only the drain bound does), bounded by LEASE_TTL_SECONDS because past
 // that the Lease has expired and the commit could only be rejected. A failed commit is not retried.
 // A commit sent to the Datastore records one task commit span; a skipped commit records none.
+// A sent commit is logged on attemptCtx with the commit span attached, not on spanCtx: spanCtx
+// carries the commit bound, and logCommit would take its timeout for a drain cancellation and
+// skip the warning. A skipped commit has no span, so it logs on attemptCtx (the Workflow root).
 func (d *Daemon) commitClaimedTask(attemptCtx context.Context, claimed claimedTask, held heldTaskOutcome) {
 	path := commitPathNone
 	if !held.leaseUnproven {
@@ -436,7 +441,7 @@ func (d *Daemon) commitClaimedTask(attemptCtx context.Context, claimed claimedTa
 	spanCtx, span := d.startCommitSpan(commitCtx, claimed, path)
 	outcome, err := d.runCommit(spanCtx, claimed, path, held.result)
 	d.endCommitSpan(attemptCtx, span, outcome, err)
-	d.logCommit(attemptCtx, claimed, path, outcome, err)
+	d.logCommit(trace.ContextWithSpan(attemptCtx, span), claimed, path, outcome, err)
 }
 
 // runCommit issues the commit for path on the Heartbeat pool, using claimed's Lease and this

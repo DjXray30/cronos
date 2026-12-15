@@ -503,8 +503,9 @@ func readURLMember(raw json.RawMessage) (string, error) {
 	if u.Hostname() == "" {
 		return "", payloadError("url", "missing host")
 	}
-	// url.Parse accepts an unbracketed authority with extra colons (http://h:80:80/x, http://::1/x)
-	// and splits it at the last one, leaving a colon in the host name.
+	// Since Go 1.26 url.Parse rejects an unbracketed authority with extra colons (http://h:80:80/x,
+	// http://::1/x), so those fail above like a non-numeric port. With GODEBUG=urlstrictcolons=0 it
+	// accepts them and splits at the last colon, leaving a colon in the host name: reject that here.
 	if !strings.HasPrefix(u.Host, "[") && strings.ContainsAny(u.Hostname(), ":]") {
 		return "", payloadError("url", "invalid port")
 	}

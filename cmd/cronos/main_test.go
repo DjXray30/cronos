@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"cronos/internal/config"
 	"cronos/internal/db"
 	"cronos/internal/tracing"
@@ -214,9 +216,12 @@ func mockInitDBMissingHeartbeat(_ context.Context, _ *config.Config) (*db.Pools,
 
 // captureStdout redirects os.Stdout to a pipe so the JSON log lines that run writes can be read.
 // finish restores slog's default logger, the log package's output and flags, and os.Stdout, then returns the captured lines parsed as
-// JSON. It is idempotent and also registered with t.Cleanup.
+// JSON. It is idempotent and also registered with t.Cleanup. It pins LOG_LEVEL=info and
+// LOG_FORMAT=json, so callers see info-level JSON whatever the shell exports.
 func captureStdout(t *testing.T) (finish func() []map[string]any) {
 	t.Helper()
+	t.Setenv("LOG_LEVEL", "info")
+	t.Setenv("LOG_FORMAT", "json")
 	origLogger := slog.Default()
 	origLogWriter := log.Writer()
 	origLogFlags := log.Flags()
@@ -590,5 +595,321 @@ func TestRun_TracingInitErrorIsWrapped(t *testing.T) {
 	}
 	if initCalled {
 		t.Error("initDB called after tracing init failed")
+	}
+}
+
+// captureRawStdout redirects os.Stdout to a pipe like captureStdout, but finish returns the raw
+// lines without parsing them, and runs inspect (if non-nil) before the original default logger is
+// restored. It does not pin LOG_*: each caller sets its own. finish is idempotent and also
+// registered with t.Cleanup.
+func captureRawStdout(t *testing.T, inspect func()) (finish func() []string) {
+	t.Helper()
+	origLogger := slog.Default()
+	origLogWriter := log.Writer()
+	origLogFlags := log.Flags()
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+
+	var buf bytes.Buffer
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(&buf, r)
+	}()
+
+	var once sync.Once
+	var lines []string
+	finish = func() []string {
+		once.Do(func() {
+			if inspect != nil {
+				inspect()
+			}
+			slog.SetDefault(origLogger)
+			log.SetOutput(origLogWriter)
+			log.SetFlags(origLogFlags)
+			os.Stdout = origStdout
+			_ = w.Close()
+			<-copied
+			_ = r.Close()
+			for line := range strings.SplitSeq(buf.String(), "\n") {
+				if strings.TrimSpace(line) != "" {
+					lines = append(lines, line)
+				}
+			}
+		})
+		return lines
+	}
+	t.Cleanup(func() { finish() })
+	return finish
+}
+
+// logRoles are the two roles every TC-163 case runs for.
+var logRoles = []string{apiResourceRole, workerRole}
+
+// setLogRunEnv pins the whole environment a TC-163 run reads, so no value comes from the shell.
+func setLogRunEnv(t *testing.T, level, format string) {
+	t.Helper()
+	t.Setenv("LOG_LEVEL", level)
+	t.Setenv("LOG_FORMAT", format)
+	t.Setenv("DATABASE_URL", "postgres://dummy:5432/db")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("API_HOST", "127.0.0.1")
+	t.Setenv("API_PORT", freePort(t))
+}
+
+// runCancelled calls run for role with an already-cancelled context.
+func runCancelled(t *testing.T, role string) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return run(ctx, []string{"--role=" + role}, mockInitDB)
+}
+
+// rawLineWithMsg returns the first raw line containing msg, or "".
+func rawLineWithMsg(lines []string, msg string) string {
+	for _, l := range lines {
+		if strings.Contains(l, msg) {
+			return l
+		}
+	}
+	return ""
+}
+
+// assertTextLines fails unless every line is slog text output.
+func assertTextLines(t *testing.T, lines []string) {
+	t.Helper()
+	for _, l := range lines {
+		if json.Valid([]byte(l)) || !strings.HasPrefix(l, "time=") || !strings.Contains(l, " level=") || !strings.Contains(l, " msg=") {
+			t.Errorf("not key=value text: %q", l)
+		}
+	}
+}
+
+// assertJSONLines fails unless every line is one JSON object, and returns them parsed.
+func assertJSONLines(t *testing.T, lines []string) []map[string]any {
+	t.Helper()
+	out := make([]map[string]any, 0, len(lines))
+	for _, l := range lines {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Errorf("not one JSON object: %q: %v", l, err)
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// TC-163: text output on an emitting level.
+func TestRun_LogTextFormat(t *testing.T) {
+	for _, role := range logRoles {
+		t.Run(role, func(t *testing.T) {
+			setLogRunEnv(t, "info", "text")
+			finish := captureRawStdout(t, nil)
+			if err := runCancelled(t, role); err != nil {
+				t.Fatalf("run() = %v", err)
+			}
+			lines := finish()
+			start := rawLineWithMsg(lines, `msg="starting cronos"`)
+			if start == "" || !strings.Contains(start, `level=INFO msg="starting cronos" role=`+role) {
+				t.Fatalf("no text starting cronos line for %s in %q", role, lines)
+			}
+			assertTextLines(t, lines)
+		})
+	}
+}
+
+// TC-163: JSON output at debug.
+func TestRun_LogJSONDebug(t *testing.T) {
+	for _, role := range logRoles {
+		t.Run(role, func(t *testing.T) {
+			setLogRunEnv(t, "debug", "json")
+			var debugOn bool
+			finish := captureRawStdout(t, func() { debugOn = slog.Default().Enabled(t.Context(), slog.LevelDebug) })
+			if err := runCancelled(t, role); err != nil {
+				t.Fatalf("run() = %v", err)
+			}
+			entries := assertJSONLines(t, finish())
+			if indexOfMessage(entries, "starting cronos") < 0 {
+				t.Errorf("no starting cronos entry: %v", entries)
+			}
+			if !debugOn {
+				t.Error("default logger not enabled at debug")
+			}
+		})
+	}
+}
+
+// TC-163: filtering at warn.
+func TestRun_LogLevelWarnFilters(t *testing.T) {
+	for _, role := range logRoles {
+		t.Run(role, func(t *testing.T) {
+			setLogRunEnv(t, "warn", "json")
+			var warnOn, infoOn bool
+			finish := captureRawStdout(t, func() {
+				warnOn = slog.Default().Enabled(t.Context(), slog.LevelWarn)
+				infoOn = slog.Default().Enabled(t.Context(), slog.LevelInfo)
+			})
+			if err := runCancelled(t, role); err != nil {
+				t.Fatalf("run() = %v", err)
+			}
+			entries := assertJSONLines(t, finish())
+			for _, msg := range []string{"starting cronos", "received shutdown signal, exiting"} {
+				if indexOfMessage(entries, msg) >= 0 {
+					t.Errorf("info entry %q written at warn", msg)
+				}
+			}
+			if !warnOn || infoOn {
+				t.Errorf("Enabled(warn)=%v Enabled(info)=%v, want true/false", warnOn, infoOn)
+			}
+		})
+	}
+}
+
+// TC-163: unset LOG_LEVEL/LOG_FORMAT fall back to S-02's defaults (info, json).
+func TestRun_LogUnsetDefaults(t *testing.T) {
+	for _, role := range logRoles {
+		t.Run(role, func(t *testing.T) {
+			setLogRunEnv(t, "", "")
+			if err := os.Unsetenv("LOG_LEVEL"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Unsetenv("LOG_FORMAT"); err != nil {
+				t.Fatal(err)
+			}
+			var infoOn, debugOn bool
+			finish := captureRawStdout(t, func() {
+				infoOn = slog.Default().Enabled(t.Context(), slog.LevelInfo)
+				debugOn = slog.Default().Enabled(t.Context(), slog.LevelDebug)
+			})
+			if err := runCancelled(t, role); err != nil {
+				t.Fatalf("run() = %v", err)
+			}
+			entries := assertJSONLines(t, finish())
+			if indexOfMessage(entries, "starting cronos") < 0 {
+				t.Errorf("no starting cronos entry: %v", entries)
+			}
+			if !infoOn || debugOn {
+				t.Errorf("Enabled(info)=%v Enabled(debug)=%v, want true/false", infoOn, debugOn)
+			}
+		})
+	}
+}
+
+// replaceStartTracing swaps the startTracing seam for one that calls before, then delegates to
+// tracing.Start; called reports whether the seam ran. The seam is restored in t.Cleanup.
+func replaceStartTracing(t *testing.T, before func()) (called *bool) {
+	t.Helper()
+	orig := startTracing
+	called = new(bool)
+	startTracing = func(ctx context.Context, s tracing.Settings) (*tracing.Provider, error) {
+		*called = true
+		before()
+		return orig(ctx, s)
+	}
+	t.Cleanup(func() { startTracing = orig })
+	return called
+}
+
+// TC-163 (FR-011): the configured logger is already the default when tracing starts.
+func TestRun_LogInstalledBeforeTracing(t *testing.T) {
+	const probe = "tc163 before tracing probe"
+	for _, role := range logRoles {
+		t.Run(role, func(t *testing.T) {
+			setLogRunEnv(t, "debug", "text")
+			var debugAtStart bool
+			replaceStartTracing(t, func() {
+				debugAtStart = slog.Default().Enabled(t.Context(), slog.LevelDebug)
+				slog.Default().InfoContext(t.Context(), probe)
+			})
+			finish := captureRawStdout(t, nil)
+			if err := runCancelled(t, role); err != nil {
+				t.Fatalf("run() = %v", err)
+			}
+			lines := finish()
+			assertTextLines(t, lines)
+			probeAt, startAt := -1, -1
+			for i, l := range lines {
+				if probeAt < 0 && strings.Contains(l, probe) {
+					probeAt = i
+				}
+				if startAt < 0 && strings.Contains(l, `msg="starting cronos"`) {
+					startAt = i
+				}
+			}
+			if probeAt < 0 || startAt < 0 || probeAt > startAt {
+				t.Fatalf("want text probe before starting cronos, got %q", lines)
+			}
+			if !debugAtStart {
+				t.Error("default logger not at debug when tracing started")
+			}
+		})
+	}
+}
+
+// TC-163: invalid LOG_LEVEL or LOG_FORMAT is rejected by config.Load before anything is logged.
+func TestRun_LogInvalidValues(t *testing.T) {
+	for _, tc := range []struct{ name, level, format string }{
+		{"level verbose", "verbose", "json"},
+		{"format xml", "info", "xml"},
+	} {
+		for _, role := range logRoles {
+			t.Run(tc.name+"/"+role, func(t *testing.T) {
+				setLogRunEnv(t, tc.level, tc.format)
+				called := replaceStartTracing(t, func() {})
+				finish := captureRawStdout(t, nil)
+				err := runCancelled(t, role)
+				lines := finish()
+				if err == nil || !strings.HasPrefix(err.Error(), "config load:") {
+					t.Fatalf("run() = %v, want a config load: error", err)
+				}
+				if len(lines) != 0 {
+					t.Errorf("stdout not empty: %q", lines)
+				}
+				if *called {
+					t.Error("startTracing called after an invalid log setting")
+				}
+			})
+		}
+	}
+}
+
+// TC-163: run installs the correlating handler for each role.
+func TestRun_LogCorrelatingHandlerInstalled(t *testing.T) {
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x16, 0x3a, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{0x16, 0x3b, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+	})
+	for _, role := range logRoles {
+		t.Run(role, func(t *testing.T) {
+			setLogRunEnv(t, "info", "json")
+			finish := captureRawStdout(t, func() {
+				slog.Default().InfoContext(trace.ContextWithSpanContext(t.Context(), sc), "tc163 traced probe")
+				slog.Default().InfoContext(t.Context(), "tc163 untraced probe")
+			})
+			if err := runCancelled(t, role); err != nil {
+				t.Fatalf("run() = %v", err)
+			}
+			entries := assertJSONLines(t, finish())
+			traced := indexOfMessage(entries, "tc163 traced probe")
+			untraced := indexOfMessage(entries, "tc163 untraced probe")
+			if traced < 0 || untraced < 0 {
+				t.Fatalf("probes missing: %v", entries)
+			}
+			if entries[traced]["trace_id"] != sc.TraceID().String() || entries[traced]["span_id"] != sc.SpanID().String() {
+				t.Errorf("traced probe = %v, want trace_id %s span_id %s", entries[traced], sc.TraceID(), sc.SpanID())
+			}
+			if _, ok := entries[untraced]["trace_id"]; ok {
+				t.Errorf("untraced probe has trace_id: %v", entries[untraced])
+			}
+			if _, ok := entries[untraced]["span_id"]; ok {
+				t.Errorf("untraced probe has span_id: %v", entries[untraced])
+			}
+		})
 	}
 }
