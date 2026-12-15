@@ -12,7 +12,7 @@ import (
 )
 
 func TestServer_Routing(t *testing.T) {
-	srv := api.NewServer("127.0.0.1:0", time.Second, slog.New(slog.DiscardHandler))
+	srv := api.NewServer("127.0.0.1:0", time.Second, slog.New(slog.DiscardHandler), noopTracer())
 
 	called := false
 	srv.Handle("GET /test", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -86,7 +86,7 @@ func TestServer_Routing(t *testing.T) {
 }
 
 func TestServer_GracefulShutdown(t *testing.T) {
-	srv := api.NewServer("127.0.0.1:0", 500*time.Millisecond, slog.New(slog.DiscardHandler))
+	srv := api.NewServer("127.0.0.1:0", 500*time.Millisecond, slog.New(slog.DiscardHandler), noopTracer())
 
 	reqStarted := make(chan struct{})
 	reqFinish := make(chan struct{})
@@ -142,7 +142,7 @@ func TestServer_GracefulShutdown(t *testing.T) {
 }
 
 func TestServer_GraceOverrun(t *testing.T) {
-	srv := api.NewServer("127.0.0.1:0", 50*time.Millisecond, slog.New(slog.DiscardHandler))
+	srv := api.NewServer("127.0.0.1:0", 50*time.Millisecond, slog.New(slog.DiscardHandler), noopTracer())
 
 	reqStarted := make(chan struct{})
 
@@ -191,7 +191,7 @@ func TestServer_Run_BindFailure(t *testing.T) {
 	}
 	defer ln.Close()
 
-	srv := api.NewServer(ln.Addr().String(), time.Second, slog.New(slog.DiscardHandler))
+	srv := api.NewServer(ln.Addr().String(), time.Second, slog.New(slog.DiscardHandler), noopTracer())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 

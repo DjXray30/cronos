@@ -336,7 +336,7 @@ func TestActiveReaper_IntervalFromConfig(t *testing.T) {
 			td := newUninitTestDaemon(t)
 			cfg := validConfig()
 			cfg.ReaperIntervalSeconds = tc.seconds
-			if err := td.d.Init(cfg, pools, td.logger); err != nil {
+			if err := td.d.Init(cfg, pools, td.logger, noopTracer()); err != nil {
 				t.Fatalf("Init: %v", err)
 			}
 			h := enableReaper(td, nil)
@@ -588,7 +588,7 @@ func TestActiveReaper_StartsAfterLoopStart(t *testing.T) {
 		loggedFirst.Store(td.logs.countMessage("worker loop started") == 1)
 		return factory(d)
 	}
-	if err := td.d.Init(validConfig(), pools, td.logger); err != nil {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -1005,7 +1005,7 @@ func TestActiveReaper_LogsNeverRevealSecrets(t *testing.T) {
 	td := newUninitTestDaemon(t)
 	cfg := validConfig()
 	cfg.DatabaseURL = sentinelURL
-	if err := td.d.Init(cfg, pools, td.logger); err != nil {
+	if err := td.d.Init(cfg, pools, td.logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	h := enableReaper(td, func(_ context.Context, call int) (int64, error) {

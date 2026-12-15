@@ -371,7 +371,7 @@ func TestLogBackoffScan_Rules(t *testing.T) {
 		td := newUninitTestDaemon(t)
 		cfg := validConfig()
 		cfg.DatabaseURL = url
-		if err := td.d.Init(cfg, pools, td.logger); err != nil {
+		if err := td.d.Init(cfg, pools, td.logger, noopTracer()); err != nil {
 			t.Fatalf("Init: %v", err)
 		}
 		leaky := fmt.Errorf("worker: backoff scan: statement: dial %s: password %s rejected: %w", url, password, errScanTest)

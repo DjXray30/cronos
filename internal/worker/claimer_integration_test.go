@@ -440,7 +440,7 @@ func newClaimDaemonOn(t *testing.T, urls listenerTestURLs, sqlDB *sql.DB) *claim
 	cfg := validConfig()
 	cfg.DatabaseURL = urls.listen
 	cfg.LeaseTTLSeconds = 30
-	if err := f.d.Init(cfg, pools, logger); err != nil {
+	if err := f.d.Init(cfg, pools, logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return f

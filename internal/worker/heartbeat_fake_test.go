@@ -62,6 +62,8 @@ type renewalFakeConnector struct {
 	commitCalls int
 	// beginErr, commitErr and rollbackErr make BeginTx, Commit and Rollback fail.
 	beginErr, commitErr, rollbackErr error
+	// beginHook, if set before use, sees each BeginTx context (under the fake's mutex).
+	beginHook func(ctx context.Context)
 	// changed is notified after every recorded statement, so tests can wait without sleeping.
 	changed *broadcast
 }
@@ -138,9 +140,12 @@ func (*renewalFakeConn) Begin() (driver.Tx, error)           { return nil, errRe
 // types (the TTL stays an int).
 func (*renewalFakeConn) CheckNamedValue(*driver.NamedValue) error { return nil }
 
-func (f *renewalFakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+func (f *renewalFakeConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, error) {
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
+	if f.c.beginHook != nil {
+		f.c.beginHook(ctx)
+	}
 	f.c.begins++
 	if f.c.beginErr != nil {
 		return nil, f.c.beginErr

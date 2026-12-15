@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 const readHeaderTimeout = 5 * time.Second
@@ -22,15 +24,15 @@ type Server struct {
 }
 
 // NewServer constructs a Server on addr with the middleware chain installed.
-// Graceful shutdown waits at most shutdownTimeout to drain in-flight requests
-// and logger receives request entries.
-func NewServer(addr string, shutdownTimeout time.Duration, logger *slog.Logger) *Server {
+// Graceful shutdown waits up to shutdownTimeout for in-flight requests. Each request gets one log
+// entry on logger and one server span on tracer, which must not be nil.
+func NewServer(addr string, shutdownTimeout time.Duration, logger *slog.Logger, tracer trace.Tracer) *Server {
 	mux := http.NewServeMux()
 	return &Server{
 		addr: addr,
 		mux:  mux,
 		httpServer: &http.Server{
-			Handler:           wrapMiddleware(mux, logger),
+			Handler:           wrapMiddleware(mux, logger, tracer),
 			ReadHeaderTimeout: readHeaderTimeout,
 		},
 		shutdownTimeout: shutdownTimeout,

@@ -56,9 +56,11 @@ type heartbeat struct {
 	leaseTTLSeconds int
 	interval        time.Duration
 	cancel          context.CancelCauseFunc
-	// workflowID only tags the heartbeat warnings for correlation. It sits outside lease because a
-	// renewal doesn't match on it.
+	// workflowID is only for correlation, on heartbeat warnings and renewal spans. It sits outside
+	// lease because the renewal statement doesn't match on it.
 	workflowID string
+	// attemptCount is the attempt_count at claim time, recorded only on renewal spans.
+	attemptCount int
 }
 
 // renewLease runs one Lease Renewal on ds, a single statement outside any transaction. It returns
@@ -175,6 +177,7 @@ func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) h
 		interval:        heartbeatInterval(d.cfg.HeartbeatIntervalSeconds),
 		cancel:          cancel,
 		workflowID:      task.workflowID,
+		attemptCount:    task.attemptCount,
 	}
 	heartbeatDone := d.startGoroutine(heartbeatCtx, func(ctx context.Context) { d.runHeartbeat(ctx, hb) })
 	result, executed := d.handleClaimedTask(heartbeatCtx, task)
@@ -192,7 +195,8 @@ func (d *Daemon) holdClaimedTask(attemptCtx context.Context, task claimedTask) h
 // ticks don't pile up: the ticker buffers at most one, so a slow renewal leaves at most one due. The
 // first Lease loss or failure ends it without retry and cancels ctx with the matching cause. If ctx
 // ends first it returns at once and ignores any renewal in flight, so a cancelled renewal is never
-// reported as a failure.
+// reported as a failure. Each renewal records one lease renewal span, ended before runHeartbeat
+// cancels ctx.
 func (d *Daemon) runHeartbeat(ctx context.Context, hb heartbeat) {
 	ticker := d.newHeartbeatTicker(hb.interval)
 	defer ticker.Stop()
@@ -205,18 +209,23 @@ func (d *Daemon) runHeartbeat(ctx context.Context, hb heartbeat) {
 		if ctx.Err() != nil {
 			return
 		}
-		renewed, err := d.renewWithinBound(ctx, hb)
+		spanCtx, span := d.startRenewalSpan(ctx, hb)
+		renewed, err := d.renewWithinBound(spanCtx, hb)
 		if ctx.Err() != nil {
+			d.endRenewalSpan(span, renewalCancelled, nil)
 			return
 		}
 		if err != nil {
+			d.endRenewalSpan(span, renewalFailed, err)
 			d.endHeartbeat(ctx, hb, fmt.Errorf("%w: %w", errHeartbeatFailed, err), err)
 			return
 		}
 		if !renewed {
+			d.endRenewalSpan(span, renewalLeaseLost, nil)
 			d.endHeartbeat(ctx, hb, errLeaseLost, nil)
 			return
 		}
+		d.endRenewalSpan(span, renewalRenewed, nil)
 	}
 }
 

@@ -33,7 +33,7 @@ var uuidV4Pattern = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[8
 func startChainServer(t *testing.T, logger *slog.Logger, routes map[string]http.Handler) (string, *http.Client) {
 	t.Helper()
 
-	srv := api.NewServer("127.0.0.1:0", time.Second, logger)
+	srv := api.NewServer("127.0.0.1:0", time.Second, logger, noopTracer())
 	for pattern, h := range routes {
 		srv.Handle(pattern, h)
 	}

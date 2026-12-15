@@ -340,7 +340,7 @@ func newListenerTestDaemonURL(t *testing.T, pools *db.Pools, connString string, 
 	td.d.listener.connect = l.connector.connect
 	td.d.listener.newRetryTimer = l.timers.factory
 	td.d.listener.randInt64N = func(int64) int64 { return 0 }
-	if err := td.d.Init(l.cfg, pools, logger); err != nil {
+	if err := td.d.Init(l.cfg, pools, logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return l

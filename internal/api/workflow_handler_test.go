@@ -111,7 +111,7 @@ func serveChain(h http.Handler, logger *slog.Logger, req *http.Request) *httptes
 	mux := http.NewServeMux()
 	mux.Handle(SubmitWorkflowRoute, h)
 	rec := httptest.NewRecorder()
-	wrapMiddleware(mux, logger).ServeHTTP(rec, req)
+	wrapMiddleware(mux, logger, noopTracer()).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -532,7 +532,7 @@ func newStatusChain(reader WorkflowReader, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle(SubmitWorkflowRoute, NewWorkflowHandler(&fakeSubmitter{}, logger))
 	mux.Handle(GetWorkflowRoute, NewGetWorkflowHandler(reader, nil, logger))
-	return wrapMiddleware(mux, logger)
+	return wrapMiddleware(mux, logger, noopTracer())
 }
 
 // recordsAtLevel returns the captured log records at level ("WARN", "ERROR", ...), in order.

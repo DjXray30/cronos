@@ -522,7 +522,7 @@ func TestBackoffScheduler_StartsAfterLoopStart(t *testing.T) {
 		return ft.factory()(d)
 	}
 	td.d.scanBackoff = func(context.Context) (int64, error) { return 0, nil }
-	if err := td.d.Init(validConfig(), pools, td.logger); err != nil {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -969,7 +969,7 @@ func TestBackoffScheduler_LogsNeverRevealSecrets(t *testing.T) {
 	td := newUninitTestDaemon(t)
 	cfg := validConfig()
 	cfg.DatabaseURL = sentinelURL
-	if err := td.d.Init(cfg, pools, td.logger); err != nil {
+	if err := td.d.Init(cfg, pools, td.logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	h := enableScheduler(td, func(_ context.Context, call int) (int64, error) {

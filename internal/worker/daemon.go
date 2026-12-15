@@ -26,8 +26,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"cronos/internal/config"
 	"cronos/internal/db"
+	"cronos/internal/tracing"
 )
 
 // ErrInvalidDependency is returned by Init, wrapped with a message naming the first missing or
@@ -131,9 +134,12 @@ type Daemon struct {
 	stopRequested     chan struct{}
 	done              chan struct{}
 
-	cfg             *config.Config
-	pools           *db.Pools
-	logger          *slog.Logger
+	cfg    *config.Config
+	pools  *db.Pools
+	logger *slog.Logger
+	// tracer records the claim, renewal, execution and commit spans; the DAG evaluation span takes
+	// its tracer from the commit span instead. Init sets it and rejects nil.
+	tracer          trace.Tracer
 	sweepInterval   time.Duration
 	shutdownTimeout time.Duration
 	// workerIdentity is stored as worker_id on every Task this Daemon claims. Only New sets it, so
@@ -299,14 +305,21 @@ const (
 //   - derive any heartbeat or Task context from ctx, never the root context (O-2);
 //   - start goroutines only through startGoroutine (O-3);
 //   - write exactly one debug entry per attempt, with a source attribute (O-5);
+//   - record exactly one task claim span per attempt, timed to the attempt's real start and end;
 //   - treat wakes and sweeps the same.
 func (d *Daemon) claimOneTask(ctx context.Context, source triggerSource) {
+	start := time.Now()
 	task, outcome, err := d.claimWithDaemonDependencies(ctx)
+	end := time.Now()
+	d.recordClaimSpan(ctx, source, outcome, task, err, start, end)
 	d.logClaimAttempt(ctx, source, outcome, task.id, err)
 	if outcome == claimOutcomeClaimed {
-		held := d.holdClaimedTask(ctx, task)
+		// The Task's spans join its Workflow's trace. WorkflowParent only adds a context value, so
+		// the attempt's cancellation, deadline and cause carry through unchanged.
+		taskCtx := tracing.WorkflowParent(ctx, task.workflowID)
+		held := d.holdClaimedTask(taskCtx, task)
 		if held.executed {
-			d.commitClaimedTask(ctx, task, held)
+			d.commitClaimedTask(taskCtx, task, held)
 		}
 	}
 }
@@ -392,11 +405,13 @@ func (d *Daemon) logClaimAttempt(ctx context.Context, source triggerSource, outc
 	d.logger.DebugContext(ctx, "worker claim attempt", attrs...)
 }
 
-// executeClaimedTask is the production handleClaimedTask: it executes task's webhook under the
-// heartbeat-derived ctx, logs the result and returns it with true so claimOneTask commits it. It
-// writes nothing to the Datastore itself.
+// executeClaimedTask is the production handleClaimedTask: it runs task's webhook under the
+// heartbeat-derived ctx inside one webhook execution span, logs the result, and returns it with
+// true so claimOneTask commits it. It writes nothing to the Datastore itself.
 func (d *Daemon) executeClaimedTask(ctx context.Context, task claimedTask) (executionResult, bool) {
-	result := d.webhooks.execute(ctx, task, d.redactError)
+	spanCtx, span := d.startExecutionSpan(ctx, task)
+	result := d.webhooks.execute(spanCtx, task, d.redactError)
+	d.endExecutionSpan(span, result)
 	d.logExecution(ctx, task, result)
 	return result, true
 }
@@ -439,12 +454,13 @@ func (d *Daemon) redactError(err error) string {
 	return newRedactor(d.cfg.DatabaseURL)(err.Error())
 }
 
-// Init validates cfg, pools and logger, stores them along with the sweep interval and drain bound
-// derived from cfg, and moves the Daemon to Initialized. It does no Datastore I/O and starts
-// nothing. The state is checked first: ErrAlreadyInitialized when Initialized or Running,
-// ErrStopped when Stopped, whatever the arguments. An invalid argument returns a wrapped
-// ErrInvalidDependency and leaves the Daemon Uninitialized, so Init can be retried.
-func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger) error {
+// Init validates cfg, pools, logger and tracer, stores them with the sweep interval, reaper
+// interval and drain bound derived from cfg, and moves the Daemon to Initialized. It does no
+// Datastore I/O and starts nothing. The state is checked first: ErrAlreadyInitialized when
+// Initialized or Running, ErrStopped when Stopped, whatever the arguments. An invalid argument
+// returns a wrapped ErrInvalidDependency and leaves the Daemon Uninitialized, so Init can be
+// retried.
+func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger, tracer trace.Tracer) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch d.state {
@@ -454,12 +470,13 @@ func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger) 
 		return ErrStopped
 	case stateUninitialized:
 	}
-	if err := validateDependencies(cfg, pools, logger); err != nil {
+	if err := validateDependencies(cfg, pools, logger, tracer); err != nil {
 		return err
 	}
 	d.cfg = cfg
 	d.pools = pools
 	d.logger = logger
+	d.tracer = tracer
 	d.sweepInterval = time.Duration(cfg.ListenFallbackSweepSeconds) * time.Second
 	d.reaperInterval = heartbeatInterval(cfg.ReaperIntervalSeconds)
 	d.shutdownTimeout = time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second
@@ -469,12 +486,12 @@ func (d *Daemon) Init(cfg *config.Config, pools *db.Pools, logger *slog.Logger) 
 
 // validateDependencies returns the first failed check as an ErrInvalidDependency naming the
 // dependency, in this order: config, sweep interval, shutdown timeout, pools, Main, Heartbeat,
-// logger, DATABASE_URL, Lease TTL, heartbeat interval, MAX_TASK_ATTEMPTS, REAPER_INTERVAL_SECONDS.
-// Append new checks so existing failures keep their order and text. Some checks repeat
+// logger, DATABASE_URL, Lease TTL, heartbeat interval, MAX_TASK_ATTEMPTS, REAPER_INTERVAL_SECONDS,
+// tracer. Append new checks so existing failures keep their order and text. Some checks repeat
 // config.Load's because a Config can be built by hand: a non-positive interval panics
 // time.NewTicker, and a blank DATABASE_URL lets the driver fall back to environment and
 // local-socket defaults. Pools are nil-checked, not dialled.
-func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logger) error {
+func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logger, tracer trace.Tracer) error {
 	switch {
 	case cfg == nil:
 		return fmt.Errorf("%w: configuration is nil", ErrInvalidDependency)
@@ -507,6 +524,9 @@ func validateDependencies(cfg *config.Config, pools *db.Pools, logger *slog.Logg
 		if cfg.ReaperIntervalSeconds <= 0 {
 			return fmt.Errorf("%w: REAPER_INTERVAL_SECONDS must be greater than 0 (got %d)",
 				ErrInvalidDependency, cfg.ReaperIntervalSeconds)
+		}
+		if tracer == nil {
+			return fmt.Errorf("%w: tracer is nil", ErrInvalidDependency)
 		}
 		return nil
 	}

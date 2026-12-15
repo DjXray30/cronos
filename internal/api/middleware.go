@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"cronos/internal/uuid"
 )
 
@@ -51,11 +53,6 @@ func RequestIDFromContext(ctx context.Context) string {
 // newRequestID returns a fresh lowercase UUIDv4 (xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx).
 func newRequestID() string {
 	return uuid.NewV4()
-}
-
-// OTelSpanCreator is where request tracing will go in S-24.
-func OTelSpanCreator(next http.Handler) http.Handler {
-	return next
 }
 
 // LoggingMiddleware emits a "request started", and a
@@ -144,6 +141,7 @@ func (rec *statusRecorder) Unwrap() http.ResponseWriter {
 
 // wrapMiddleware wraps router h in the middleware chain,
 // outermost to innermost: BodySizeLimiter → RequestIDInjector → OTelSpanCreator → LoggingMiddleware.
-func wrapMiddleware(h http.Handler, logger *slog.Logger) http.Handler {
-	return BodySizeLimiter(RequestIDInjector(OTelSpanCreator(LoggingMiddleware(logger, h))))
+// tracer must not be nil; pass a noop tracer to disable tracing.
+func wrapMiddleware(h http.Handler, logger *slog.Logger, tracer trace.Tracer) http.Handler {
+	return BodySizeLimiter(RequestIDInjector(OTelSpanCreator(tracer, LoggingMiddleware(logger, h))))
 }

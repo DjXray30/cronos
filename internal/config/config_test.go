@@ -236,3 +236,69 @@ func TestLoad_HeartbeatLeaseBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestLoad_OTLPEndpoint(t *testing.T) {
+	valid := []struct {
+		name  string
+		set   bool
+		value string
+		want  string
+	}{
+		{"unset", false, "", "http://localhost:4317"},
+		{"empty means export off", true, "", ""},
+		{"http with port", true, "http://localhost:4317", "http://localhost:4317"},
+		{"https without port", true, "https://collector", "https://collector"},
+		{"trailing slash", true, "http://collector/", "http://collector/"},
+		{"ipv6 with port", true, "http://[::1]:4317", "http://[::1]:4317"},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Clearenv()
+			t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+			if tc.set {
+				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.value)
+			}
+			c, err := Load()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if c.OTELExporterOTLPEndpoint != tc.want {
+				t.Fatalf("endpoint = %q, want %q", c.OTELExporterOTLPEndpoint, tc.want)
+			}
+		})
+	}
+
+	invalid := []string{
+		"ftp://x",
+		"http://",
+		"http://:4317",
+		"http://localhost:0",
+		"http://localhost:65536",
+		"http://localhost:",
+		"http://[::1]:",
+		"http://user@host",
+		"http://host?q",
+		"http://host?",
+		"http://host#f",
+		"http://localhost:4317#",
+		"http://host/v1/traces",
+		"http:host",
+		"localhost:4317",
+		"http://localhost:port",
+	}
+	for _, value := range invalid {
+		t.Run("invalid "+value, func(t *testing.T) {
+			os.Clearenv()
+			t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", value)
+			_, err := Load()
+			if err != errInvalidOTLPEndpoint { //nolint:errorlint,err113 // the fixed sentinel itself, unwrapped
+				t.Fatalf("Load error = %v, want errInvalidOTLPEndpoint", err)
+			}
+			const want = "config: OTEL_EXPORTER_OTLP_ENDPOINT must be an http or https URL with a host, an optional port and no path, query, fragment or user information"
+			if err.Error() != want {
+				t.Fatalf("error text = %q", err.Error())
+			}
+		})
+	}
+}

@@ -597,7 +597,7 @@ func TestClaimAttempt_ProductionLogEntries(t *testing.T) {
 		pools, _, _ := newClaimFakePools(t)
 		d := New()
 		logger, logs := newRecordingLogger()
-		if err := d.Init(validConfig(), pools, logger); err != nil {
+		if err := d.Init(validConfig(), pools, logger, noopTracer()); err != nil {
 			t.Fatalf("Init: %v", err)
 		}
 		d.attemptClaim(context.Background(), triggerSweep)

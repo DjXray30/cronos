@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/stdlib"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"cronos/internal/api"
 	"cronos/internal/workflow"
@@ -35,7 +36,7 @@ import (
 func startStatusServer(t *testing.T, db *sql.DB) (baseURL string) {
 	t.Helper()
 	logger := slog.New(slog.DiscardHandler)
-	srv := api.NewServer("127.0.0.1:0", time.Second, logger)
+	srv := api.NewServer("127.0.0.1:0", time.Second, logger, noop.NewTracerProvider().Tracer(""))
 	srv.Handle(api.SubmitWorkflowRoute, api.NewWorkflowHandler(workflow.NewService(db), logger))
 	srv.Handle(api.GetWorkflowRoute, api.NewGetWorkflowHandler(workflow.Store{}, db, logger))
 

@@ -163,7 +163,7 @@ func newListenerIntegration(t *testing.T) *listenerIntegration {
 	f.d.newReaperTicker = nil
 	cfg := validConfig()
 	cfg.DatabaseURL = urls.listen
-	if err = f.d.Init(cfg, pools, logger); err != nil {
+	if err = f.d.Init(cfg, pools, logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 

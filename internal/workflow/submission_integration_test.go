@@ -27,6 +27,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"cronos/internal/api"
 	"cronos/internal/workflow"
@@ -42,7 +43,7 @@ var rfc3339UTC = regexp.MustCompile(`"(created_at|updated_at)":"(\d{4}-\d{2}-\d{
 // middleware applies, on a loopback listener bound before Serve starts.
 func startServer(t *testing.T, h http.Handler) (baseURL string) {
 	t.Helper()
-	srv := api.NewServer("127.0.0.1:0", time.Second, slog.New(slog.DiscardHandler))
+	srv := api.NewServer("127.0.0.1:0", time.Second, slog.New(slog.DiscardHandler), noop.NewTracerProvider().Tracer(""))
 	srv.Handle(api.SubmitWorkflowRoute, h)
 
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")

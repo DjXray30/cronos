@@ -13,9 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"cronos/internal/api"
 	"cronos/internal/config"
 	"cronos/internal/db"
+	"cronos/internal/tracing"
 	"cronos/internal/worker"
 	"cronos/internal/workflow"
 )
@@ -30,6 +33,10 @@ func main() {
 }
 
 var errInvalidRole = errors.New("invalid or missing --role flag. Valid values: api, worker")
+
+// startTracing is tracing.Start, held in a variable so tests can force the "tracing init:" error.
+// No configuration that passes config.Load makes tracing.Start fail.
+var startTracing = tracing.Start
 
 func run(ctx context.Context, args []string, initDB func(context.Context, *config.Config) (*db.Pools, error)) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -57,6 +64,18 @@ func run(ctx context.Context, args []string, initDB func(context.Context, *confi
 		return fmt.Errorf("config load: %w", err)
 	}
 
+	// Start tracing before the Datastore so its deferred Shutdown runs last, after the role's drain
+	// and pools.Close. The flush then covers a failed Datastore startup and every drained span.
+	provider, err := startTracing(ctx, tracing.Settings{
+		Endpoint:    cfg.OTELExporterOTLPEndpoint,
+		ServiceName: cfg.OTELServiceName,
+		Role:        *role,
+	})
+	if err != nil {
+		return fmt.Errorf("tracing init: %w", err)
+	}
+	defer provider.Shutdown(context.WithoutCancel(ctx))
+
 	pools, err := initDB(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("db init: %w", err)
@@ -67,21 +86,21 @@ func run(ctx context.Context, args []string, initDB func(context.Context, *confi
 
 	switch *role {
 	case "api":
-		return runAPI(ctx, cfg, pools)
+		return runAPI(ctx, cfg, pools, provider.Tracer())
 	case "worker":
-		return runWorker(ctx, cfg, pools)
+		return runWorker(ctx, cfg, pools, provider.Tracer())
 	default:
 		return errInvalidRole
 	}
 }
 
-func runAPI(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
+func runAPI(ctx context.Context, cfg *config.Config, pools *db.Pools, tracer trace.Tracer) error {
 	addr := net.JoinHostPort(cfg.APIHost, strconv.Itoa(cfg.APIPort))
 	shutdownTimeout := time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second
 
-	srv := api.NewServer(addr, shutdownTimeout, slog.Default())
+	srv := api.NewServer(addr, shutdownTimeout, slog.Default(), tracer)
 	srv.Handle(api.HealthRoute, api.NewHealthHandler(pools.Main, slog.Default()))
-	srv.Handle(api.SubmitWorkflowRoute, api.NewWorkflowHandler(workflow.NewService(pools.Main), slog.Default()))
+	srv.Handle(api.SubmitWorkflowRoute, api.NewWorkflowHandler(api.TraceSubmissions(workflow.NewService(pools.Main), tracer), slog.Default()))
 	srv.Handle(api.GetWorkflowRoute, api.NewGetWorkflowHandler(workflow.Store{}, pools.Main, slog.Default()))
 
 	slog.Info("starting cronos", "role", "api")
@@ -98,9 +117,9 @@ func runAPI(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
 // Run returns nil. An Init failure or an expired drain bound is returned wrapped, so the process
 // exits non-zero. Do not wrap Run in a timeout: the daemon already applies SHUTDOWN_TIMEOUT_SECONDS.
 // The pools stay open until run's deferred Close.
-func runWorker(ctx context.Context, cfg *config.Config, pools *db.Pools) error {
+func runWorker(ctx context.Context, cfg *config.Config, pools *db.Pools, tracer trace.Tracer) error {
 	daemon := worker.New()
-	if err := daemon.Init(cfg, pools, slog.Default()); err != nil {
+	if err := daemon.Init(cfg, pools, slog.Default(), tracer); err != nil {
 		return fmt.Errorf("worker init: %w", err)
 	}
 

@@ -333,7 +333,7 @@ func newUninitTestDaemon(t *testing.T) *testDaemon {
 func newTestDaemon(t *testing.T, pools *db.Pools) *testDaemon {
 	t.Helper()
 	td := newUninitTestDaemon(t)
-	if err := td.d.Init(validConfig(), pools, td.logger); err != nil {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return td
@@ -492,7 +492,7 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			td := newUninitTestDaemon(t)
-			err := td.d.Init(tc.cfg, tc.pools, tc.logger)
+			err := td.d.Init(tc.cfg, tc.pools, tc.logger, noopTracer())
 			if !errors.Is(err, ErrInvalidDependency) {
 				t.Fatalf("Init() = %v, want ErrInvalidDependency", err)
 			}
@@ -515,10 +515,10 @@ func TestDaemonInit_RejectsInvalidDependencies(t *testing.T) {
 func TestDaemonInit_RetryAfterFailure(t *testing.T) {
 	pools, _, _ := testPools(t)
 	td := newUninitTestDaemon(t)
-	if err := td.d.Init(validConfig(), &db.Pools{Main: pools.Main}, td.logger); !errors.Is(err, ErrInvalidDependency) {
+	if err := td.d.Init(validConfig(), &db.Pools{Main: pools.Main}, td.logger, noopTracer()); !errors.Is(err, ErrInvalidDependency) {
 		t.Fatalf("Init(nil Heartbeat) = %v, want ErrInvalidDependency", err)
 	}
-	if err := td.d.Init(validConfig(), pools, td.logger); err != nil {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); err != nil {
 		t.Fatalf("Init(valid) after failure = %v, want nil", err)
 	}
 	if got := td.state(); got != stateInitialized {
@@ -529,7 +529,7 @@ func TestDaemonInit_RetryAfterFailure(t *testing.T) {
 func TestDaemonInit_Repeated(t *testing.T) {
 	pools, _, _ := testPools(t)
 	td := newTestDaemon(t, pools)
-	if err := td.d.Init(validConfig(), pools, td.logger); !errors.Is(err, ErrAlreadyInitialized) {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); !errors.Is(err, ErrAlreadyInitialized) {
 		t.Fatalf("second Init = %v, want ErrAlreadyInitialized", err)
 	}
 	if got := td.state(); got != stateInitialized {
@@ -874,7 +874,7 @@ func TestDaemonNew_ProductionHandlers(t *testing.T) {
 	}
 	pools, _, _ := newClaimFakePools(t)
 	logger, logs := newRecordingLogger()
-	if err := d.Init(validConfig(), pools, logger); err != nil {
+	if err := d.Init(validConfig(), pools, logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	d.onWake(context.Background())
@@ -1100,7 +1100,7 @@ func TestDaemonShutdown_BeforeInit(t *testing.T) {
 	if err := td.d.Shutdown(cancelledContext()); err != nil {
 		t.Fatalf("Shutdown(cancelled) before Init = %v, want nil", err)
 	}
-	if err := td.d.Init(validConfig(), pools, td.logger); !errors.Is(err, ErrStopped) {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); !errors.Is(err, ErrStopped) {
 		t.Errorf("Init after Shutdown = %v, want ErrStopped", err)
 	}
 	if err := td.d.Run(t.Context()); !errors.Is(err, ErrStopped) {
@@ -1121,7 +1121,7 @@ func TestDaemonShutdown_BeforeRun(t *testing.T) {
 	if n := td.rec.wakes.Load() + td.rec.sweeps.Load(); n != 0 {
 		t.Errorf("%d dispatches, want 0", n)
 	}
-	if err := td.d.Init(validConfig(), pools, td.logger); !errors.Is(err, ErrStopped) {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); !errors.Is(err, ErrStopped) {
 		t.Errorf("Init after Shutdown = %v, want ErrStopped", err)
 	}
 }
@@ -1286,7 +1286,7 @@ func TestDaemonLifecycleTable(t *testing.T) {
 func lifecycleCellsUninitialized(t *testing.T, pools, invalidPools *db.Pools) {
 	t.Helper()
 	td, _ := bringTo(t.Context(), t, pools, stateUninitialized)
-	if err := td.d.Init(validConfig(), invalidPools, td.logger); !errors.Is(err, ErrInvalidDependency) || td.state() != stateUninitialized {
+	if err := td.d.Init(validConfig(), invalidPools, td.logger, noopTracer()); !errors.Is(err, ErrInvalidDependency) || td.state() != stateUninitialized {
 		t.Errorf("Init(invalid) = %v state %d, want ErrInvalidDependency and Uninitialized", err, td.state())
 	}
 	if err := td.d.Run(t.Context()); !errors.Is(err, ErrNotInitialized) || td.state() != stateUninitialized {
@@ -1295,7 +1295,7 @@ func lifecycleCellsUninitialized(t *testing.T, pools, invalidPools *db.Pools) {
 	if n := td.rec.wakes.Load() + td.rec.sweeps.Load(); n != 0 {
 		t.Errorf("Run dispatched %d events, want 0", n)
 	}
-	if err := td.d.Init(validConfig(), pools, td.logger); err != nil || td.state() != stateInitialized {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); err != nil || td.state() != stateInitialized {
 		t.Errorf("Init(valid) = %v state %d, want nil and Initialized", err, td.state())
 	}
 	td2, _ := bringTo(t.Context(), t, pools, stateUninitialized)
@@ -1307,10 +1307,10 @@ func lifecycleCellsUninitialized(t *testing.T, pools, invalidPools *db.Pools) {
 func lifecycleCellsInitialized(t *testing.T, pools *db.Pools) {
 	t.Helper()
 	td, _ := bringTo(t.Context(), t, pools, stateInitialized)
-	if err := td.d.Init(validConfig(), pools, td.logger); !errors.Is(err, ErrAlreadyInitialized) || td.state() != stateInitialized {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); !errors.Is(err, ErrAlreadyInitialized) || td.state() != stateInitialized {
 		t.Errorf("Init = %v state %d, want ErrAlreadyInitialized and Initialized", err, td.state())
 	}
-	if err := td.d.Init(nil, nil, nil); !errors.Is(err, ErrAlreadyInitialized) {
+	if err := td.d.Init(nil, nil, nil, noopTracer()); !errors.Is(err, ErrAlreadyInitialized) {
 		t.Errorf("Init(nil, nil, nil) = %v, want ErrAlreadyInitialized (state check first)", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1332,10 +1332,10 @@ func lifecycleCellsInitialized(t *testing.T, pools *db.Pools) {
 func lifecycleCellsRunning(t *testing.T, pools *db.Pools) {
 	t.Helper()
 	td, result := bringTo(t.Context(), t, pools, stateRunning)
-	if err := td.d.Init(validConfig(), pools, td.logger); !errors.Is(err, ErrAlreadyInitialized) || td.state() != stateRunning {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); !errors.Is(err, ErrAlreadyInitialized) || td.state() != stateRunning {
 		t.Errorf("Init = %v state %d, want ErrAlreadyInitialized and Running", err, td.state())
 	}
-	if err := td.d.Init(nil, nil, nil); !errors.Is(err, ErrAlreadyInitialized) {
+	if err := td.d.Init(nil, nil, nil, noopTracer()); !errors.Is(err, ErrAlreadyInitialized) {
 		t.Errorf("Init(nil, nil, nil) = %v, want ErrAlreadyInitialized (state check first)", err)
 	}
 	if err := td.d.Run(t.Context()); !errors.Is(err, ErrAlreadyRunning) || td.state() != stateRunning {
@@ -1364,10 +1364,10 @@ func lifecycleCellsRunning(t *testing.T, pools *db.Pools) {
 func lifecycleCellsStopped(t *testing.T, pools *db.Pools) {
 	t.Helper()
 	td, _ := bringTo(t.Context(), t, pools, stateStopped)
-	if err := td.d.Init(validConfig(), pools, td.logger); !errors.Is(err, ErrStopped) || td.state() != stateStopped {
+	if err := td.d.Init(validConfig(), pools, td.logger, noopTracer()); !errors.Is(err, ErrStopped) || td.state() != stateStopped {
 		t.Errorf("Init = %v state %d, want ErrStopped and Stopped", err, td.state())
 	}
-	if err := td.d.Init(nil, nil, nil); !errors.Is(err, ErrStopped) {
+	if err := td.d.Init(nil, nil, nil, noopTracer()); !errors.Is(err, ErrStopped) {
 		t.Errorf("Init(nil, nil, nil) = %v, want ErrStopped (state check first)", err)
 	}
 	td.wake <- struct{}{}
@@ -1534,9 +1534,9 @@ func TestDaemonLifecycle_ConcurrentTrials(t *testing.T) {
 				td, preRunResult := bringTo(context.Background(), t, pools, st.state)
 				d := td.d
 				calls := [callCount]func() error{
-					callInitValidA:         func() error { return d.Init(validConfig(), pools, td.logger) },
-					callInitValidB:         func() error { return d.Init(validConfig(), pools, td.logger) },
-					callInitInvalid:        func() error { return d.Init(validConfig(), invalidPools, td.logger) },
+					callInitValidA:         func() error { return d.Init(validConfig(), pools, td.logger, noopTracer()) },
+					callInitValidB:         func() error { return d.Init(validConfig(), pools, td.logger, noopTracer()) },
+					callInitInvalid:        func() error { return d.Init(validConfig(), invalidPools, td.logger, noopTracer()) },
 					callRunA:               func() error { return d.Run(context.Background()) },
 					callRunB:               func() error { return d.Run(context.Background()) },
 					callShutdownBackground: func() error { return d.Shutdown(context.Background()) },
@@ -1568,7 +1568,7 @@ func TestDaemonLifecycle_ConcurrentTrials(t *testing.T) {
 				if outcome := d.recordedOutcome(); !sameError(results[callShutdownBackground], outcome) {
 					violations = append(violations, fmt.Sprintf("Shutdown(background) = %v, recorded outcome %v", results[callShutdownBackground], outcome))
 				}
-				if err := d.Init(validConfig(), pools, td.logger); !errors.Is(err, ErrStopped) {
+				if err := d.Init(validConfig(), pools, td.logger, noopTracer()); !errors.Is(err, ErrStopped) {
 					violations = append(violations, fmt.Sprintf("follow-up Init = %v, want ErrStopped", err))
 				}
 				if err := d.Run(context.Background()); !errors.Is(err, ErrStopped) {
@@ -1662,4 +1662,25 @@ func TestDaemonRun_ResourceRelease(t *testing.T) {
 		assertReleased(t, td)
 		assertNoDrain(t, td)
 	})
+}
+
+func TestDaemonInit_NilTracerIsLastCheck(t *testing.T) {
+	pools, _, _ := testPools(t)
+	td := newUninitTestDaemon(t)
+	err := td.d.Init(validConfig(), pools, td.logger, nil)
+	if !errors.Is(err, ErrInvalidDependency) || err.Error() != "worker: invalid dependency: tracer is nil" {
+		t.Fatalf("Init(nil tracer) = %v, want %q", err, "worker: invalid dependency: tracer is nil")
+	}
+	if got := td.state(); got != stateUninitialized {
+		t.Errorf("state = %d, want Uninitialized", got)
+	}
+	cfg := validConfig()
+	cfg.ReaperIntervalSeconds = 0
+	err = td.d.Init(cfg, pools, td.logger, nil)
+	if err == nil || !strings.Contains(err.Error(), "REAPER_INTERVAL_SECONDS") {
+		t.Fatalf("Init(bad reaper interval, nil tracer) = %v, want the reaper error first", err)
+	}
+	if err := td.d.Init(nil, pools, nil, nil); err == nil || !strings.Contains(err.Error(), "configuration is nil") {
+		t.Fatalf("Init(nil config, nil tracer) = %v, want the config error first", err)
+	}
 }

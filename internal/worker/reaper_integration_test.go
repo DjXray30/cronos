@@ -76,7 +76,7 @@ func newReapPassDaemon(t *testing.T, urls listenerTestURLs) *Daemon {
 	d := New()
 	cfg := validConfig()
 	cfg.DatabaseURL = urls.pool
-	if err := d.Init(cfg, pools, logger); err != nil {
+	if err := d.Init(cfg, pools, logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return d

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -37,6 +38,8 @@ var (
 	errInvalidLogLevel               = errors.New("config: LOG_LEVEL must be one of: debug, info, warn, error")
 	errInvalidLogFormat              = errors.New("config: LOG_FORMAT must be one of: text, json")
 	errInvalidHeartbeatLeaseRelation = errors.New("config: HEARTBEAT_INTERVAL_SECONDS must be less than LEASE_TTL_SECONDS / 2")
+	// errInvalidOTLPEndpoint never includes the value, which may contain credentials.
+	errInvalidOTLPEndpoint = errors.New("config: OTEL_EXPORTER_OTLP_ENDPOINT must be an http or https URL with a host, an optional port and no path, query, fragment or user information")
 )
 
 // Config represents global configuration state, sourced exclusively from environment at startup.
@@ -73,7 +76,8 @@ type Config struct {
 	// Frequency at which the Active Reaper scans for lapsed Tasks (expired leases).
 	ReaperIntervalSeconds int
 
-	// OLTP gRPC endpoint for exporting OTel traces to Jaeger.
+	// OTLP gRPC endpoint for exporting traces to Jaeger. Unset uses the default; set but empty turns
+	// export off, while spans are still created and incoming trace context is still continued.
 	OTELExporterOTLPEndpoint string
 
 	// OTel service.name attached to every trace.
@@ -97,7 +101,11 @@ func Load() (*Config, error) {
 	c.DatabaseURL = dbURL
 
 	c.APIHost = getEnvOrDefault("API_HOST", defaultAPIHost)
-	c.OTELExporterOTLPEndpoint = getEnvOrDefault("OTEL_EXPORTER_OTLP_ENDPOINT", defaultOTELExporterOTLPEndpoint)
+	// LookupEnv, not getEnvOrDefault: an endpoint set to "" must stay empty; it turns export off.
+	c.OTELExporterOTLPEndpoint = defaultOTELExporterOTLPEndpoint
+	if val, ok := os.LookupEnv("OTEL_EXPORTER_OTLP_ENDPOINT"); ok {
+		c.OTELExporterOTLPEndpoint = val
+	}
 	c.OTELServiceName = getEnvOrDefault("OTEL_SERVICE_NAME", defaultOTELServiceName)
 	c.LogLevel = getEnvOrDefault("LOG_LEVEL", defaultLogLevel)
 	c.LogFormat = getEnvOrDefault("LOG_FORMAT", defaultLogFormat)
@@ -195,11 +203,52 @@ func validateConstraints(c *Config) error {
 		return errInvalidLogFormat
 	}
 
+	if err := validateOTLPEndpoint(c.OTELExporterOTLPEndpoint); err != nil {
+		return err
+	}
+
 	// Compare without integer division: 3/2 would truncate to 1 and reject a 1s heartbeat
 	// with a 3s lease, which is strictly less than half the lease (docs/09 test profile).
 	if 2*c.HeartbeatIntervalSeconds >= c.LeaseTTLSeconds {
 		return errInvalidHeartbeatLeaseRelation
 	}
 
+	return nil
+}
+
+// validateOTLPEndpoint accepts "" (export off) or an http/https URL with a host, an optional port
+// in 1..65535, and no user information, query, fragment or path other than "/". Every failure
+// returns errInvalidOTLPEndpoint, so a value that may hold credentials is never echoed.
+func validateOTLPEndpoint(endpoint string) error {
+	if endpoint == "" {
+		return nil
+	}
+	// url.Parse leaves no trace of an empty trailing "#" (there is no ForceFragment), so check first.
+	if strings.Contains(endpoint, "#") {
+		return errInvalidOTLPEndpoint
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return errInvalidOTLPEndpoint
+	}
+	switch {
+	case u.Scheme != "http" && u.Scheme != "https":
+		return errInvalidOTLPEndpoint
+	case u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+		return errInvalidOTLPEndpoint
+	case u.Hostname() == "":
+		return errInvalidOTLPEndpoint
+	// "http://localhost:" parses with an empty Port(), so catch the trailing colon on Host.
+	case strings.HasSuffix(u.Host, ":"):
+		return errInvalidOTLPEndpoint
+	case u.Path != "" && u.Path != "/":
+		return errInvalidOTLPEndpoint
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return errInvalidOTLPEndpoint
+		}
+	}
 	return nil
 }

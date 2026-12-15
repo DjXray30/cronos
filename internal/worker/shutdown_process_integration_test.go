@@ -152,6 +152,12 @@ type workerProcess struct {
 // is still running and waits for both helper goroutines.
 func startWorkerProcess(t *testing.T, bin string, env []string) *workerProcess {
 	t.Helper()
+	return startCronosProcess(t, bin, "worker", env)
+}
+
+// startCronosProcess is startWorkerProcess for any --role value.
+func startCronosProcess(t *testing.T, bin, role string, env []string) *workerProcess {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("stdout pipe: %v", err)
@@ -160,9 +166,9 @@ func startWorkerProcess(t *testing.T, bin string, env []string) *workerProcess {
 		stdout: r, changed: newBroadcast(),
 		stdoutDone: make(chan struct{}), exited: make(chan struct{}),
 	}
-	// #nosec G204 -- the binary this test just built, with a fixed argument. The context only kills a
+	// #nosec G204 -- the binary this test just built, with a fixed role argument. The context only kills a
 	// process that outlives its test, which cleanup would also do.
-	p.cmd = exec.CommandContext(t.Context(), bin, "--role=worker")
+	p.cmd = exec.CommandContext(t.Context(), bin, "--role="+role)
 	p.cmd.Env = env
 	p.cmd.Stdout = w
 	p.cmd.Stderr = &p.stderr

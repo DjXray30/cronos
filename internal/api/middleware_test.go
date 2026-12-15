@@ -436,37 +436,3 @@ func TestBodySizeLimiter_NoBodyUnchanged(t *testing.T) {
 			limited.Code, limited.Header(), limited.Body, direct.Code, direct.Header(), direct.Body)
 	}
 }
-
-func TestOTelSpanCreator_Passthrough(t *testing.T) {
-	var (
-		calls  int
-		gotReq *http.Request
-		gotCtx context.Context
-	)
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		gotReq, gotCtx = r, r.Context()
-		w.Header().Set("X-Test", "1")
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = io.WriteString(w, "payload")
-	})
-
-	direct := httptest.NewRecorder()
-	inner.ServeHTTP(direct, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody))
-
-	calls = 0
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
-	wrapped := httptest.NewRecorder()
-	api.OTelSpanCreator(inner).ServeHTTP(wrapped, req)
-
-	if calls != 1 {
-		t.Errorf("inner handler invoked %d times, want 1", calls)
-	}
-	if gotReq != req || gotCtx != req.Context() {
-		t.Error("inner handler did not receive the unmodified request and context")
-	}
-	if wrapped.Code != direct.Code || !reflect.DeepEqual(wrapped.Header(), direct.Header()) || !bytes.Equal(wrapped.Body.Bytes(), direct.Body.Bytes()) {
-		t.Errorf("wrapped response (%d %v %q) differs from direct (%d %v %q)",
-			wrapped.Code, wrapped.Header(), wrapped.Body, direct.Code, direct.Header(), direct.Body)
-	}
-}

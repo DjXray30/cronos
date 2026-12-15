@@ -12,6 +12,7 @@ import (
 
 	"cronos/internal/db"
 	"cronos/internal/task"
+	"cronos/internal/tracing"
 )
 
 // successCommitStatement is TDD §5's Commit-Time Lease Revalidation; a test checks it matches the
@@ -264,8 +265,11 @@ func commitSuccess(ctx context.Context, ds commitDatastore, l lease, attemptCoun
 // unlocked dependents and any Workflow completion commit with the success. An error rolls the
 // success back.
 func (l lease) evaluateSuccessInTx(ctx context.Context, tx *sql.Tx) error {
-	// The counts are for tests; commit logging doesn't report them.
-	if _, err := evaluateOnSuccess(ctx, tx, l.taskID); err != nil {
+	// These counts are recorded only on the DAG evaluation span; the commit log omits them.
+	spanCtx, span := l.startDAGSpan(ctx, tracing.EvaluationSuccess)
+	evaluation, err := evaluateOnSuccess(spanCtx, tx, l.taskID)
+	endDAGSpan(span, evaluation.newlyEligible, &evaluation.workflowSucceeded, err)
+	if err != nil {
 		return wrapCommitError(ctx, task.StateSucceeded, "evaluate", err)
 	}
 	return nil
@@ -350,8 +354,11 @@ func commitTerminal(ctx context.Context, ds commitDatastore, l lease, attemptCou
 // cascade and the Workflow's failure commit with the Task's. An error rolls the terminal commit
 // back.
 func (l lease) evaluateFailureInTx(ctx context.Context, tx *sql.Tx) error {
-	// The cascade count is for tests; commit logging doesn't report it.
-	if _, err := evaluateOnFailure(ctx, tx, l.taskID); err != nil {
+	// The cascade count is recorded only on the DAG evaluation span; the commit log omits it.
+	spanCtx, span := l.startDAGSpan(ctx, tracing.EvaluationFailure)
+	cascaded, err := evaluateOnFailure(spanCtx, tx, l.taskID)
+	endDAGSpan(span, cascaded, nil, err)
+	if err != nil {
 		return wrapCommitError(ctx, task.StateFailed, "evaluate", err)
 	}
 	return nil
@@ -414,6 +421,7 @@ func maxTaskAttemptsError(scope string, maxTaskAttempts int) error {
 // needs no write. Otherwise it issues one commit on the Heartbeat pool under attemptCtx, which
 // SIGTERM doesn't cancel (only the drain bound does), bounded by LEASE_TTL_SECONDS because past
 // that the Lease has expired and the commit could only be rejected. A failed commit is not retried.
+// A commit sent to the Datastore records one task commit span; a skipped commit records none.
 func (d *Daemon) commitClaimedTask(attemptCtx context.Context, claimed claimedTask, held heldTaskOutcome) {
 	path := commitPathNone
 	if !held.leaseUnproven {
@@ -425,7 +433,9 @@ func (d *Daemon) commitClaimedTask(attemptCtx context.Context, claimed claimedTa
 	}
 	commitCtx, release := d.withCommitBound(attemptCtx, heartbeatInterval(d.cfg.LeaseTTLSeconds))
 	defer release()
-	outcome, err := d.runCommit(commitCtx, claimed, path, held.result)
+	spanCtx, span := d.startCommitSpan(commitCtx, claimed, path)
+	outcome, err := d.runCommit(spanCtx, claimed, path, held.result)
+	d.endCommitSpan(attemptCtx, span, outcome, err)
 	d.logCommit(attemptCtx, claimed, path, outcome, err)
 }
 

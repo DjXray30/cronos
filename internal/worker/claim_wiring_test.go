@@ -45,7 +45,7 @@ func newInitClaimDaemon(t *testing.T) (d *Daemon, mainConn *claimFakeConnector, 
 	pools := &db.Pools{Main: newClaimFakeDB(t, mainConn), Heartbeat: heartbeatDB}
 	logger, logs := newRecordingLogger()
 	d = New()
-	if err := d.Init(validConfig(), pools, logger); err != nil {
+	if err := d.Init(validConfig(), pools, logger, noopTracer()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return d, mainConn, heartbeatConn, logs
