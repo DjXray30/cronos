@@ -247,6 +247,8 @@ The testing strategy for Cronos strictly targets correctness, distributed concur
 
 `captureStdout` in `cmd/cronos/main_test.go` now pins `LOG_LEVEL=info` and `LOG_FORMAT=json`, so the stdout tests do not depend on the shell's values. No existing assertion changed.
 
+**Compose topology labels (S-26).** TC-35 (NFR-07) is the acceptance test for the container image and the Docker Compose topology. `specs/026-docker-compose-deployment/quickstart.md` runs it (§3) together with these slice-local checks, whose output is committed under `specs/026-docker-compose-deployment/evidence/`: `026/SC-002` (five cold starts healthy within 60 s), `026/SC-004` (clean drain, exit 0), `026/SC-005` (image size, static linkage, non-root, contents), `026/SC-006` (Workflows survive `down`/`up`), `026/SC-007` (three Worker identities), `026/SC-008` (loopback-only ports), `026/SC-009` (`.env.example` equals `09`), `026/SC-010` (trace wiring, 3 checks). No Go test is added; Go code is unchanged.
+
 ## 3. Performance Baseline Script (k6)
 
 The following `k6` script provides a reproducible baseline for NFR-03 (latency under scale), simulating Workflow submissions. Execute this within the GitHub Actions runner (standard 2-core hardware baseline).

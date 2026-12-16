@@ -46,8 +46,8 @@ flowchart TD
 ## 2. Prerequisites
 
 To build, test, and run the system locally, ensure you have the following installed:
-*   **Go:** Version `1.25` or later
-*   **Docker & Docker Compose:** For running the local single-node cluster (PostgreSQL 17, Jaeger)
+*   **Go:** Version `1.26` or later
+*   **Docker & Docker Compose:** For running the local single-node cluster (PostgreSQL 18, Jaeger)
 *   **Git:** For source control and CI/CD operations
 
 ---
@@ -56,8 +56,8 @@ To build, test, and run the system locally, ensure you have the following instal
 
 Cronos relies on an environment configuration file to boot. 
 
-1. Create an environment file (e.g. `.env`) in the project root.
-2. Populate it exactly as defined in the **09_environment_configuration_template.md**:
+1. Copy the template to `.env` in the project root: `cp .env.example .env`.
+2. The template holds exactly the values defined in the **09_environment_configuration_template.md**:
 
 ```env
 DATABASE_URL=postgres://user:password@localhost:5432/cronos?sslmode=disable
@@ -89,6 +89,29 @@ docker compose pull
 # Launch the entire stack in detached mode
 docker compose up -d
 ```
+
+Once it is up, these host addresses are available, all bound to loopback (`127.0.0.1`) only:
+
+*   **API Gateway:** `http://localhost:8080`
+*   **Jaeger UI:** `http://localhost:16686`
+*   **OTLP (gRPC) trace receiver:** `localhost:4317`
+*   **Datastore (PostgreSQL):** `localhost:5432`
+
+The schema is applied automatically only when the Datastore volume is empty. To apply a later migration to an existing volume:
+
+```bash
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U user -d cronos < migrations/<NNN>_<name>_up.sql
+```
+
+To stop or reset the stack:
+
+```bash
+docker compose stop     # stop the containers; they stay stopped until started again
+docker compose down     # remove the containers; keeps the Datastore volume and its data
+docker compose down -v  # also delete the Datastore volume
+```
+
+`docker compose down -v` is also the recovery when the first initialization failed: the restarted Datastore has no schema marker, stays `unhealthy`, and the Cronos services never start.
 
 You can verify the database is ready by checking `pg_isready -h localhost -p 5432 -U user`.
 
