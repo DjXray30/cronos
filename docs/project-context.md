@@ -5,7 +5,7 @@
 *   **Stack**: Go >=1.25, PostgreSQL >=17 (datastore only, no external lock managers), Docker Compose (local single-node cluster MVP).
 *   **Execution**: Single modular binary (`cronos --role=api`, `cronos --role=worker`). Traps `SIGTERM`/`SIGINT` for graceful shutdown.
 *   **Observability**: OpenTelemetry tracing (Jaeger via OTLP), structured JSON logging (`slog`). Root Trace ID = `workflow_id`. Logs enriched with Trace/Span IDs.
-*   **API Framework**: `net/http`. Contract auto-generated from code annotations using `swaggo` (`swag init -g cmd/cronos/main.go -o docs/`). No manual YAML maintenance.
+*   **API Framework**: `net/http`. Contract auto-generated from code annotations using `swaggo` into `api/swagger.json` and `api/swagger.yaml`, which are committed and never hand-edited (see Generate API Contract below). No manual YAML maintenance.
 *   **Migrations**: Numbered SQL files (e.g., `001_initial_schema.sql`, manual `N_down.sql` for rollback).
 
 ## Core Invariants & Constraints
@@ -65,4 +65,5 @@
 *   **Integration Tests**: `go test -v -tags=integration,concurrency -race ./...`
 *   **Chaos Tests**: `go test -v -tags=chaos -race ./...` (requires Toxiproxy)
 *   **Run Stack**: `docker compose up -d`
+*   **Generate API Contract**: `go run github.com/swaggo/swag/cmd/swag@v1.16.6 init -d cmd/cronos,internal/api -g main.go -o api --outputTypes json,yaml` (`-d` lists the packages holding annotations, so a handler added outside `internal/api` must be added to `-d`).
 *   **CI Pipeline Constraints**: Relies on `golangci-lint`, `govulncheck`, `gosec`.

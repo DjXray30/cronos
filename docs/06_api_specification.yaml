@@ -10,8 +10,9 @@
 # to prevent specification drift and reclaim engineering time.
 #
 # The canonical API contract is defined inline in the Go source code via swaggo
-# annotations on each HTTP handler function. Running `swag init` produces the
-# generated docs/swagger.json and docs/swagger.yaml artifacts at build time.
+# annotations on each HTTP handler function. The generation command below writes
+# api/swagger.json and api/swagger.yaml. Both are committed; developers regenerate
+# them after changing an annotation, and nothing generates them during the build.
 #
 # This file is retained as a placeholder to preserve the artifact numbering
 # scheme referenced by AGENTS.md and the traceability matrix.
@@ -46,9 +47,8 @@
 #
 # ## Generation Command
 #
-#   go install github.com/swaggo/swag/cmd/swag@latest
-#   swag init -g cmd/cronos/main.go -o docs/
+#   go run github.com/swaggo/swag/cmd/swag@v1.16.6 init -d cmd/cronos,internal/api -g main.go -o api --outputTypes json,yaml
 #
-# The generated docs/swagger.yaml replaces this file as the machine-readable
+# The generated api/swagger.yaml replaces this file as the machine-readable
 # API contract for client SDK generation and contract testing.
 # ==============================================================================

@@ -20,10 +20,22 @@ type Pinger interface {
 
 // HealthResponse is the JSON body returned by the readiness probe.
 type HealthResponse struct {
+	// Always present. ok (with 200) when the Datastore answered the readiness check, or unavailable
+	// (with 503) when it did not.
 	Status string `json:"status"`
 }
 
-// NewHealthHandler returns the HealthRoute handler.
+// NewHealthHandler returns the HealthRoute handler. It pings the Datastore within
+// healthPingTimeout. A failed ping is logged and answered with 503 rather than 500, so
+// orchestrators read it as "not ready".
+//
+//	@Summary		Check readiness
+//	@Description	Reports whether the API is ready, meaning it can reach the Datastore.
+//	@Tags			health
+//	@Produce		json
+//	@Success		200	{object}	api.HealthResponse	"Ready: status is ok"
+//	@Failure		503	{object}	api.HealthResponse	"Not ready: status is unavailable"
+//	@Router			/health [get]
 func NewHealthHandler(pinger Pinger, logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), healthPingTimeout)

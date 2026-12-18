@@ -17,6 +17,7 @@ import (
 // struct tags can't express (exact-case names, no repeated names, no invalid UTF-8).
 // Keep the two in step when the wire format changes.
 type SubmitWorkflowRequest struct {
+	// Required. The Workflow's Tasks, at least one.
 	Tasks []TaskRequest `json:"tasks"`
 }
 
@@ -27,9 +28,15 @@ type SubmitWorkflowRequest struct {
 // is read only by swag, which can't describe json.RawMessage otherwise. Prerequisites, null or
 // omitted for none, lists the IDs of Tasks in the same submission that must succeed first.
 type TaskRequest struct {
-	ID            string          `json:"id"`
-	Payload       json.RawMessage `json:"payload,omitempty"       swaggertype:"object"`
-	Prerequisites []string        `json:"prerequisites,omitempty"`
+	// Required. The Client's name for the Task: any non-empty string, unique within this submission
+	// and not necessarily a UUID. Prerequisites refer to it, and responses return it as name.
+	ID string `json:"id"`
+	// Optional. The Task's input: any JSON value (object, array, string, number, boolean or null).
+	// When absent, {} is stored; an explicit null is stored as null.
+	Payload json.RawMessage `json:"payload,omitempty" swaggertype:"object"`
+	// Optional. The ids, as given in this submission, of the Tasks that must succeed before this
+	// Task can run. Null, omitted or empty means none; unknown ids and cycles are rejected.
+	Prerequisites []string `json:"prerequisites,omitempty"`
 }
 
 // Limits of the request body.

@@ -1,0 +1,349 @@
+{
+    "consumes": [
+        "application/json"
+    ],
+    "produces": [
+        "application/json"
+    ],
+    "swagger": "2.0",
+    "info": {
+        "description": "Submits Workflows of dependent Tasks and reports their Workflow Status and Task States. The API has no authentication.",
+        "title": "Cronos API",
+        "contact": {},
+        "version": "1.0"
+    },
+    "basePath": "/api/v1",
+    "paths": {
+        "/health": {
+            "get": {
+                "description": "Reports whether the API is ready, meaning it can reach the Datastore.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "health"
+                ],
+                "summary": "Check readiness",
+                "responses": {
+                    "200": {
+                        "description": "Ready: status is ok",
+                        "schema": {
+                            "$ref": "#/definitions/api.HealthResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Not ready: status is unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.HealthResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/workflows": {
+            "post": {
+                "description": "Stores a Workflow of Tasks and their prerequisites, at most once per Idempotency-Key.\nTasks without prerequisites become Eligible on commit. If the key is already stored, the body must\nstill be well-formed but is otherwise ignored, and 200 returns the Workflow's current state.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "workflows"
+                ],
+                "summary": "Submit a Workflow",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "UUID in the 36-character hyphenated form, any case",
+                        "name": "Idempotency-Key",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "The Workflow's Tasks",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/api.SubmitWorkflowRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Workflow already stored under this key",
+                        "schema": {
+                            "$ref": "#/definitions/api.WorkflowResponse"
+                        }
+                    },
+                    "201": {
+                        "description": "Workflow created",
+                        "schema": {
+                            "$ref": "#/definitions/api.WorkflowResponse"
+                        },
+                        "headers": {
+                            "Location": {
+                                "type": "string",
+                                "description": "/api/v1/workflows/{id}"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Malformed request, or Workflow rejected (invalid graph, cycle, payload too large or unstorable)",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body exceeds 256 MiB",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Outcome unknown; retry with the same Idempotency-Key",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/workflows/{id}": {
+            "get": {
+                "description": "Returns the Workflow Status and every Task's State as stored, from one consistent read.\nTasks are in stored order (creation time, then name). result_payload appears only on Succeeded Tasks with a stored result and may be any JSON value.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "workflows"
+                ],
+                "summary": "Get a Workflow",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Workflow ID (not the Idempotency-Key): UUID in the 36-character hyphenated form, any case",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Workflow found",
+                        "schema": {
+                            "$ref": "#/definitions/api.WorkflowStatusResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Identifier is not a UUID in the 36-character hyphenated form",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No Workflow has this identifier",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "The Datastore failed; retry the request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        }
+    },
+    "definitions": {
+        "api.ErrorResponse": {
+            "type": "object",
+            "properties": {
+                "details": {
+                    "description": "Always present. Reserved for structured detail; currently always the empty object {}.",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "error_code": {
+                    "description": "Always present. One of bad-request, invalid-graph, cycle-detected, not-found or\ninternal-error; a 413 also uses bad-request. Branch on this, not on message.",
+                    "type": "string"
+                },
+                "message": {
+                    "description": "Always present. A human-readable explanation of the error. Its wording may change, and long\nidentifiers quoted in it are cut short and end with an ellipsis.",
+                    "type": "string"
+                }
+            }
+        },
+        "api.HealthResponse": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "description": "Always present. ok (with 200) when the Datastore answered the readiness check, or unavailable\n(with 503) when it did not.",
+                    "type": "string"
+                }
+            }
+        },
+        "api.SubmitWorkflowRequest": {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "description": "Required. The Workflow's Tasks, at least one.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.TaskRequest"
+                    }
+                }
+            }
+        },
+        "api.TaskRequest": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "description": "Required. The Client's name for the Task: any non-empty string, unique within this submission\nand not necessarily a UUID. Prerequisites refer to it, and responses return it as name.",
+                    "type": "string"
+                },
+                "payload": {
+                    "description": "Optional. The Task's input: any JSON value (object, array, string, number, boolean or null).\nWhen absent, {} is stored; an explicit null is stored as null.",
+                    "type": "object"
+                },
+                "prerequisites": {
+                    "description": "Optional. The ids, as given in this submission, of the Tasks that must succeed before this\nTask can run. Null, omitted or empty means none; unknown ids and cycles are rejected.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "api.TaskResponse": {
+            "type": "object",
+            "properties": {
+                "attempt_count": {
+                    "description": "Always present. How many times a Worker has claimed the Task; 0 before the first claim.",
+                    "type": "integer"
+                },
+                "created_at": {
+                    "description": "Always present. When the Task was stored, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                },
+                "id": {
+                    "description": "Always present. The Task's ID: a UUID generated by the Datastore. The id the Client submitted\nis in name.",
+                    "type": "string"
+                },
+                "name": {
+                    "description": "Always present. The id the Client gave the Task in the submission.",
+                    "type": "string"
+                },
+                "state": {
+                    "description": "Always present. The Task State: Pending, Eligible, Claimed, Succeeded or Failed. A Pending\nTask waits on its prerequisites; an Eligible one is ready for a Worker to claim.",
+                    "type": "string"
+                },
+                "updated_at": {
+                    "description": "Always present. When the Task last changed, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                }
+            }
+        },
+        "api.WorkflowResponse": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "description": "Always present. When the Workflow was stored, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                },
+                "id": {
+                    "description": "Always present. The Workflow's ID: a UUID generated by the Datastore, distinct from the\nIdempotency-Key.",
+                    "type": "string"
+                },
+                "idempotency_key": {
+                    "description": "Always present. The Idempotency-Key the Workflow is stored under, as a lowercase UUID; keys\ndiffering only in case are the same key.",
+                    "type": "string"
+                },
+                "status": {
+                    "description": "Always present. The Workflow Status: Pending, Succeeded or Failed. It stays Pending until\nevery Task has succeeded or one has failed.",
+                    "type": "string"
+                },
+                "tasks": {
+                    "description": "Always present, never null. The Workflow's Tasks in stored order (creation time, then name),\nwhich may differ from submission order.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.TaskResponse"
+                    }
+                },
+                "updated_at": {
+                    "description": "Always present. When the Workflow last changed, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                }
+            }
+        },
+        "api.WorkflowStatusResponse": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "description": "Always present. When the Workflow was stored, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                },
+                "id": {
+                    "description": "Always present. The Workflow's ID: a UUID generated by the Datastore, distinct from the\nIdempotency-Key.",
+                    "type": "string"
+                },
+                "idempotency_key": {
+                    "description": "Always present. The Idempotency-Key the Workflow is stored under, as a lowercase UUID; keys\ndiffering only in case are the same key.",
+                    "type": "string"
+                },
+                "status": {
+                    "description": "Always present. The Workflow Status: Pending, Succeeded or Failed. It stays Pending until\nevery Task has succeeded or one has failed.",
+                    "type": "string"
+                },
+                "tasks": {
+                    "description": "Always present, never null. Every Task of the Workflow with its Task State, read in the same\nsnapshot as status, in stored order (creation time, then name).",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.WorkflowStatusTaskResponse"
+                    }
+                },
+                "updated_at": {
+                    "description": "Always present. When the Workflow last changed, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                }
+            }
+        },
+        "api.WorkflowStatusTaskResponse": {
+            "type": "object",
+            "properties": {
+                "attempt_count": {
+                    "description": "Always present. How many times a Worker has claimed the Task; 0 before the first claim.",
+                    "type": "integer"
+                },
+                "created_at": {
+                    "description": "Always present. When the Task was stored, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                },
+                "id": {
+                    "description": "Always present. The Task's ID: a UUID generated by the Datastore. The id the Client submitted\nis in name.",
+                    "type": "string"
+                },
+                "name": {
+                    "description": "Always present. The id the Client gave the Task in the submission.",
+                    "type": "string"
+                },
+                "result_payload": {
+                    "description": "Present only on a Succeeded Task with a stored result. Any JSON value (object, array, string,\nnumber, boolean or null), embedded as JSON rather than as a quoted string. A stored null is\nreturned as null.",
+                    "type": "object"
+                },
+                "state": {
+                    "description": "Always present. The Task State: Pending, Eligible, Claimed, Succeeded or Failed. A Pending\nTask waits on its prerequisites; an Eligible one is ready for a Worker to claim.",
+                    "type": "string"
+                },
+                "updated_at": {
+                    "description": "Always present. When the Task last changed, as an RFC 3339 timestamp in UTC.",
+                    "type": "string"
+                }
+            }
+        }
+    }
+}

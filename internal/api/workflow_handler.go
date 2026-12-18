@@ -32,17 +32,17 @@ type WorkflowSubmitter interface {
 	Submit(ctx context.Context, in workflow.NewWorkflow) (workflow.Workflow, bool, error)
 }
 
-// NewWorkflowHandler returns the SubmitWorkflowRoute handler. It checks the Idempotency-Key
-// header and the body before calling s, so malformed requests never reach the Datastore, then
+// NewWorkflowHandler returns the SubmitWorkflowRoute handler. It validates the Idempotency-Key
+// header and the body before calling s, so malformed requests never reach the Datastore. It
 // answers 201 with Location for a new Workflow, 200 for a stored key, 400 or 413 for a rejected
-// request, and 500 when the outcome is unknown (logged once with the request ID).
-// It relies on the standard middleware for the body cap and request ID, and passes the request
-// context to s so a disconnected Client cancels the Datastore work.
+// request, and 500 when the outcome is unknown (cause logged once with the request ID). The body
+// cap and request ID come from the standard middleware. s gets the request context, so a Client
+// that disconnects cancels the Datastore work.
 //
 //	@Summary		Submit a Workflow
-//	@Description	Stores a Workflow of Tasks and their prerequisites, idempotently by Idempotency-Key.
-//	@Description	Tasks without prerequisites become Eligible on commit. For a key already stored, the body must
-//	@Description	still be well-formed but is otherwise ignored, and the Workflow's current state is returned with 200.
+//	@Description	Stores a Workflow of Tasks and their prerequisites, at most once per Idempotency-Key.
+//	@Description	Tasks without prerequisites become Eligible on commit. If the key is already stored, the body must
+//	@Description	still be well-formed but is otherwise ignored, and 200 returns the Workflow's current state.
 //	@Tags			workflows
 //	@Accept			json
 //	@Produce		json
@@ -54,7 +54,7 @@ type WorkflowSubmitter interface {
 //	@Failure		400				{object}	api.ErrorResponse			"Malformed request, or Workflow rejected (invalid graph, cycle, payload too large or unstorable)"
 //	@Failure		413				{object}	api.ErrorResponse			"Request body exceeds 256 MiB"
 //	@Failure		500				{object}	api.ErrorResponse			"Outcome unknown; retry with the same Idempotency-Key"
-//	@Router			/api/v1/workflows [post]
+//	@Router			/workflows [post]
 func NewWorkflowHandler(s WorkflowSubmitter, logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -159,16 +159,16 @@ const (
 	msgQueryFailed            = "the workflow could not be read; retry the request"
 )
 
-// NewGetWorkflowHandler returns the GetWorkflowRoute handler. It checks {id} with the same UUID
-// rule as Idempotency-Key, so a malformed id gets 400 without reaching the Datastore, then reads
-// the Workflow once through reader on h, passing the request context. It answers 200 with the
-// Workflow, 404 if no Workflow has the id, or 500 if the read fails (cause logged once with the
-// request ID). A read abandoned because the request ended gets no response and one warning entry.
-// HEAD runs the same code; net/http discards the body.
+// NewGetWorkflowHandler returns the GetWorkflowRoute handler. {id} must pass the same UUID rule
+// as Idempotency-Key, so every Location a submission returns is accepted and a malformed id gets
+// 400 without a Datastore call. The Workflow is read once through reader on h with the request
+// context: 200 if found, 404 if not, 500 if the read fails (cause logged once with the request
+// ID). A read abandoned because the request ended gets no response and one warning entry. HEAD
+// runs the same code; net/http discards the body.
 //
 //	@Summary		Get a Workflow
-//	@Description	Returns the Workflow Status and every Task's State as stored, read in one snapshot.
-//	@Description	Tasks are in stored order (creation time, then name). Only Succeeded Tasks with a stored result carry result_payload, which may be any JSON value.
+//	@Description	Returns the Workflow Status and every Task's State as stored, from one consistent read.
+//	@Description	Tasks are in stored order (creation time, then name). result_payload appears only on Succeeded Tasks with a stored result and may be any JSON value.
 //	@Tags			workflows
 //	@Produce		json
 //	@Param			id	path		string						true	"Workflow ID (not the Idempotency-Key): UUID in the 36-character hyphenated form, any case"
@@ -176,7 +176,7 @@ const (
 //	@Failure		400	{object}	api.ErrorResponse			"Identifier is not a UUID in the 36-character hyphenated form"
 //	@Failure		404	{object}	api.ErrorResponse			"No Workflow has this identifier"
 //	@Failure		500	{object}	api.ErrorResponse			"The Datastore failed; retry the request"
-//	@Router			/api/v1/workflows/{id} [get]
+//	@Router			/workflows/{id} [get]
 func NewGetWorkflowHandler(reader WorkflowReader, h workflow.DatastoreHandle, logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()

@@ -24,6 +24,17 @@ import (
 	"cronos/internal/workflow"
 )
 
+// main runs cronos as the API server or the worker, as --role selects, and exits 1 on error.
+// The block below is the general information for the generated contract in api/. @version is the
+// contract version of the /api/v1 routes, not a release number, and every @Router path is
+// relative to @BasePath.
+//
+//	@title			Cronos API
+//	@version		1.0
+//	@description	Submits Workflows of dependent Tasks and reports their Workflow Status and Task States. The API has no authentication.
+//	@BasePath		/api/v1
+//	@accept			json
+//	@produce		json
 func main() {
 	if err := run(context.Background(), os.Args[1:], db.Open); err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
