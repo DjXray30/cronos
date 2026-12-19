@@ -1,4 +1,13 @@
-name: Cronos SDLC Pipeline
+# Authoritative definition of the CI/CD workflow. .github/workflows/ci.yml is its installed
+# copy: the two files must stay structurally identical (they parse to the same YAML object); only
+# comments may differ. Change this file and ci.yml together.
+#
+# Jobs: six gates (lint -> unit -> integration and concurrency -> chaos -> security scan, plus the
+# independent API Contract Check), then Build Image (publishes ghcr.io/<owner>/<repo>
+# with tags latest and the commit SHA, only on a push to main), then Deploy (push to main only; a
+# no-op notice unless DEPLOY_HOST, DEPLOY_USER and DEPLOY_SSH_KEY are set). Runtime configuration of
+# the deployed services comes only from the target's .env; see docs/12 section 6.
+name: CI/CD
 
 on:
   push:
@@ -14,10 +23,10 @@ jobs:
     name: Lint & Static Analysis
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Source
+      - name: Check Out Source
         uses: actions/checkout@v4
       
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -37,10 +46,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint-and-static-analysis
     steps:
-      - name: Checkout Source
+      - name: Check Out Source
         uses: actions/checkout@v4
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -85,10 +94,10 @@ jobs:
       LISTEN_FALLBACK_SWEEP_SECONDS: "2"
       SHUTDOWN_TIMEOUT_SECONDS: "3"
     steps:
-      - name: Checkout Source
+      - name: Check Out Source
         uses: actions/checkout@v4
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -102,30 +111,132 @@ jobs:
             sleep 2
           done
 
+      - name: Apply Datastore Migrations
+        # Same selection, order and empty-set rule as deploy/postgres/apply-migrations.sh:
+        # every migrations/*_up.sql in byte-wise name order; *_down.sql is never applied.
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob
+          files=(migrations/*_up.sql)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no migrations/*_up.sql files found"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "apply-migrations: applying ${f#migrations/}"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --no-psqlrc --file "$f"
+          done
+
       - name: Run Integration and Concurrency Tests
         run: go test -v -tags=integration,concurrency -race ./...
 
-      - name: Run Store Insertion Timing (SC-003, race detector off)
+      - name: Run Store Insertion Timing
         shell: bash
         run: |
           go test -v -tags=integration -count=1 -run '^TestInsert_SC003Timing$' ./internal/workflow/ | tee sc003.log
           test "$(grep -c 'SC-003 median:' sc003.log)" -eq 4
 
-      - name: Run Load/Scale Tests (NFR-03 Validation)
+      - name: Run Load/Scale Tests
+        # One API and two workers from a binary built once (so the recorded PIDs are the servers
+        # themselves), 1,000 workflow submissions with distinct keys, at most 100 in flight.
+        # Passes only on 1000 x 201. Every started process is stopped on every exit path.
+        shell: bash
         run: |
-          go run main.go --role=api &
-          go run main.go --role=worker &
-          go run main.go --role=worker &
-          sleep 5
-          for i in {1..1000}; do
-            curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Content-Type: application/json" -H "Idempotency-Key: $(uuidgen)" -d '{"tasks":[{"id":"t1","payload":{}}]}' http://localhost:8080/api/v1/workflows &
-            if [[ $(jobs -r -p | wc -l) -ge 100 ]]; then wait -n; fi
+          set -eo pipefail
+          go build -o "$RUNNER_TEMP/cronos" ./cmd/cronos
+
+          pids=()
+          labels=()
+          cleanup() {
+            local pid deadline
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            deadline=$((SECONDS + SHUTDOWN_TIMEOUT_SECONDS + 5))
+            for pid in "${pids[@]}"; do
+              while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+            done
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then
+                echo "force-killing PID $pid"
+                kill -KILL "$pid" 2>/dev/null || true
+              fi
+              wait "$pid" 2>/dev/null || true
+            done
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+
+          start() {
+            "$RUNNER_TEMP/cronos" "--role=$1" &
+            pids+=("$!")
+            labels+=("$2")
+          }
+          start api api
+          start worker worker-1
+          start worker worker-2
+
+          # Readiness: probes may start for 60 s of wall-clock time; a process that exits fails at once.
+          # The deadline is checked before each probe and each sleep, so a probe started just before
+          # it can run its 2 s --max-time past 60 s.
+          ready=0
+          deadline=$((SECONDS + 60))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            for i in "${!pids[@]}"; do
+              if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+                echo "::error::${labels[$i]} exited before the API became ready"
+                exit 1
+              fi
+            done
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:8080/api/v1/health || true)
+            if [ "$code" = "200" ]; then ready=1; break; fi
+            remaining=$((deadline - SECONDS))
+            if [ "$remaining" -le 0 ]; then break; fi
+            sleep 1
           done
-          wait
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::API not healthy within 60s"
+            exit 1
+          fi
+
+          keys="$RUNNER_TEMP/keys"
+          : > "$keys"
+          if command -v uuidgen >/dev/null 2>&1; then
+            for _ in $(seq 1 1000); do uuidgen >> "$keys"; done
+          else
+            for _ in $(seq 1 1000); do cat /proc/sys/kernel/random/uuid >> "$keys"; done
+          fi
+          distinct=$(sort -u "$keys" | wc -l)
+          echo "distinct idempotency keys: $distinct"
+          if [ "$distinct" -ne 1000 ]; then
+            echo "::error::expected 1000 distinct idempotency keys, got $distinct"
+            exit 1
+          fi
+
+          # Body goes in a file: xargs -I{} replaces every "{}" in its arguments, so an inline body's
+          # empty payload object would become the key too.
+          body="$RUNNER_TEMP/body.json"
+          printf '%s' '{"tasks":[{"id":"t1","payload":{}}]}' > "$body"
+          results="$RUNNER_TEMP/results"
+          xargs_rc=0
+          xargs -P 100 -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time 30 -X POST \
+            -H 'Content-Type: application/json' -H 'Idempotency-Key: {}' \
+            --data-binary "@$body" \
+            http://127.0.0.1:8080/api/v1/workflows < "$keys" > "$results" || xargs_rc=$?
+          if [ "$xargs_rc" -ne 0 ]; then echo "xargs exited with status $xargs_rc"; fi
+
+          echo "responses per HTTP status:"
+          sort "$results" | uniq -c
+          total=$(wc -l < "$results")
+          created=$(grep -cx '201' "$results" || true)
+          if [ "$total" -ne 1000 ] || [ "$created" -ne 1000 ]; then
+            echo "::error::expected 1000×201, got: $(sort "$results" | uniq -c | awk '{printf "%s%s×%s", sep, $1, $2; sep=", "}')"
+            exit 1
+          fi
 
   chaos-tests:
     # Traced: NFR-01, NFR-02, NFR-09, NFR-10, NFR-11
-    name: Toxiproxy Chaos Tests
+    name: Chaos Tests
     runs-on: ubuntu-latest
     needs: integration-and-concurrency-tests
     services:
@@ -163,10 +274,10 @@ jobs:
       LISTEN_FALLBACK_SWEEP_SECONDS: "2"
       SHUTDOWN_TIMEOUT_SECONDS: "3"
     steps:
-      - name: Checkout Source
+      - name: Check Out Source
         uses: actions/checkout@v4
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -174,12 +285,41 @@ jobs:
           cache: true
 
       - name: Configure Toxiproxy
+        # Bounded waits for both services, then create the proxy and fail on any non-2xx answer.
+        shell: bash
         run: |
-          curl -s -X POST http://localhost:8474/proxies -d '{
+          set -euo pipefail
+          deadline=$((SECONDS + 60))
+          until pg_isready -h localhost -p 5432 -U user -t 2; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Datastore (postgres service) not ready within 60s"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          deadline=$((SECONDS + 60))
+          until curl -sf --max-time 2 -o /dev/null http://localhost:8474/version; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Toxiproxy control API not ready within 60s"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          curl_rc=0
+          code=$(curl -sS -o "$RUNNER_TEMP/proxy.json" -w '%{http_code}' -X POST http://localhost:8474/proxies -d '{
             "name": "postgres",
             "listen": "0.0.0.0:15432",
             "upstream": "postgres:5432"
-          }'
+          }') || curl_rc=$?
+          if [ "$curl_rc" -ne 0 ] || ! [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+            echo "::error::Toxiproxy proxy creation failed: HTTP ${code:-000}"
+            cat "$RUNNER_TEMP/proxy.json" 2>/dev/null || true
+            echo
+            exit 1
+          fi
+          echo "Toxiproxy proxy created: HTTP $code"
 
       - name: Run Chaos Tests (TC-28, TC-29, TC-34)
         run: go test -v -tags=chaos -race ./...
@@ -190,10 +330,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: chaos-tests
     steps:
-      - name: Checkout Source
+      - name: Check Out Source
         uses: actions/checkout@v4
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -211,23 +351,95 @@ jobs:
         with:
           args: ./...
 
-  # Not yet installed in .github/workflows/ci.yml: the repository has no Dockerfile or deploy
-  # target yet. The slice that adds them installs build-and-containerize and deploy.
-  build-and-containerize:
-    name: Build & Containerize
+  api-contract-check:
+    # Traced: ADR (d), Art. X.7. Regenerates api/ with the pinned swag and fails on any drift, or
+    # on any file in api/ other than the two contract files. Runs in parallel with the chain.
+    name: API Contract Check
     runs-on: ubuntu-latest
-    needs: security-and-dependency-scan
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@v4
+
+      - name: Set Up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+
+      - name: Regenerate API Contract
+        shell: bash
+        run: |
+          set -eo pipefail
+          go run github.com/swaggo/swag/cmd/swag@v1.16.6 init -d cmd/cronos,internal/api -g main.go -o api --outputTypes json,yaml 2>&1 | tee "$RUNNER_TEMP/swag.log"
+          if grep -i warning "$RUNNER_TEMP/swag.log" > "$RUNNER_TEMP/swag-warnings.log"; then
+            while IFS= read -r line; do echo "::error::$line"; done < "$RUNNER_TEMP/swag-warnings.log"
+            exit 1
+          fi
+
+      - name: Check Contract Drift
+        shell: bash
+        run: |
+          set -eo pipefail
+          failed=0
+
+          porcelain=$(git status --porcelain --untracked-files=all -- api/)
+          if [ -n "$porcelain" ]; then
+            echo "::error::API contract differs from regeneration"
+            printf '%s\n' "$porcelain"
+            git --no-pager diff -- api/
+            failed=1
+          fi
+
+          expected=$(printf '%s\n' api/swagger.json api/swagger.yaml)
+          for source in tracked present; do
+            if [ "$source" = tracked ]; then
+              actual=$(git ls-files -- api/ | sort)
+            else
+              actual=$(find api -type f | sort)
+            fi
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::api/ must contain only swagger.json and swagger.yaml"
+              comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") | sed "s/^/unexpected ($source): /"
+              comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") | sed "s/^/missing ($source): /"
+              failed=1
+            fi
+          done
+
+          exit "$failed"
+
+  build-image:
+    # Traced: FR-14 (S-28). Builds the image on every run; pushes latest and the commit SHA tag
+    # (one digest) and the registry build cache only on a push to main. No registry write otherwise.
+    name: Build Image
+    runs-on: ubuntu-latest
+    needs:
+      - lint-and-static-analysis
+      - unit-tests
+      - integration-and-concurrency-tests
+      - chaos-tests
+      - security-and-dependency-scan
+      - api-contract-check
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_ref: ${{ steps.image.outputs.name }}:${{ github.sha }}
     steps:
-      - name: Checkout Source
+      - name: Check Out Source
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
+      - name: Compute Image Name
+        id: image
+        # GHCR repository names must be lowercase; the owner here is mixed-case.
+        shell: bash
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set Up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to GitHub Container Registry
+      - name: Log In to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -235,65 +447,274 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and Push Docker Image
+        id: build
         uses: docker/build-push-action@v5
         with:
           context: .
-          push: true
-          tags: ghcr.io/${{ github.repository }}/cronos:latest
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/cronos:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/cronos:buildcache,mode=max
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.name }}:${{ github.sha }}
+          cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('type=registry,ref={0}:buildcache,mode=max', steps.image.outputs.name) || '' }}
+
+      - name: Record Image
+        shell: bash
+        env:
+          PUBLISHED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          IMAGE: ${{ steps.image.outputs.name }}
+          SHA: ${{ github.sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Container image"
+            if [ "$PUBLISHED" = "true" ]; then
+              echo "Published to GHCR:"
+              echo ""
+              echo "- \`$IMAGE:latest\`"
+              echo "- \`$IMAGE:$SHA\`"
+              echo "- digest \`$DIGEST\`"
+            else
+              echo "built, not published"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISHED" = "true" ]; then
+            echo "Published $IMAGE:latest and $IMAGE:$SHA ($DIGEST)"
+          else
+            echo "built, not published"
+          fi
 
   deploy:
-    # Traced: NFR-07
-    name: Deploy to Single-Node Cluster (Docker Compose)
+    # Traced: NFR-07; FR-15..FR-19 (S-28). Push to main only. Without the three deploy secrets the
+    # job only records a notice. Otherwise it ships the Compose bundle over SSH, starts the image
+    # this run published, and verifies the API on the target's loopback within 120 s. The host,
+    # user and key are read by one step only and never printed; one deploy runs at a time.
+    name: Deploy
     runs-on: ubuntu-latest
-    needs: build-and-containerize
-    if: github.ref == 'refs/heads/main'
+    needs: build-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
     steps:
-      - name: Checkout Source
+      - name: Preflight Deploy Secrets
+        id: preflight
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -eq 3 ]; then
+            msg="Deployment is not configured: set the repository secrets DEPLOY_HOST, DEPLOY_USER and DEPLOY_SSH_KEY to enable it."
+            echo "::notice::$msg"
+            printf '### Deployment not configured\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            list=$(printf '%s, ' "${missing[@]}")
+            echo "::error::Deploy secrets partially configured; missing: ${list%, }"
+            exit 1
+          fi
+
+      - name: Check Out Source
+        if: steps.preflight.outputs.configured == 'true'
         uses: actions/checkout@v4
 
-      - name: Deploy via SSH to Target Host
-        uses: appleboy/ssh-action@master
+      - name: Prepare Deploy Connection
+        id: conn
+        if: steps.preflight.outputs.configured == 'true'
+        shell: bash
         env:
-          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
-          DB_MAX_OPEN_CONNS: "50"
-          API_HOST: "0.0.0.0"
-          API_PORT: "8080"
-          LEASE_TTL_SECONDS: "30"
-          HEARTBEAT_INTERVAL_SECONDS: "10"
-          MAX_TASK_ATTEMPTS: "3"
-          LOG_LEVEL: "info"
-          LOG_FORMAT: "json"
-          REAPER_INTERVAL_SECONDS: "5"
-          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ secrets.PROD_OTEL_ENDPOINT }}
-          OTEL_SERVICE_NAME: "cronos"
-          LISTEN_FALLBACK_SWEEP_SECONDS: "30"
-          SHUTDOWN_TIMEOUT_SECONDS: "30"
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          envs: DATABASE_URL,DB_MAX_OPEN_CONNS,API_HOST,API_PORT,LEASE_TTL_SECONDS,HEARTBEAT_INTERVAL_SECONDS,MAX_TASK_ATTEMPTS,LOG_LEVEL,LOG_FORMAT,REAPER_INTERVAL_SECONDS,OTEL_EXPORTER_OTLP_ENDPOINT,OTEL_SERVICE_NAME,LISTEN_FALLBACK_SWEEP_SECONDS,SHUTDOWN_TIMEOUT_SECONDS
-          script: |
-            echo "Deploying Cronos via Docker Compose on Local Single-Node Cluster target..."
-            
-            export DATABASE_URL=$DATABASE_URL
-            export DB_MAX_OPEN_CONNS=$DB_MAX_OPEN_CONNS
-            export API_HOST=$API_HOST
-            export API_PORT=$API_PORT
-            export LEASE_TTL_SECONDS=$LEASE_TTL_SECONDS
-            export HEARTBEAT_INTERVAL_SECONDS=$HEARTBEAT_INTERVAL_SECONDS
-            export MAX_TASK_ATTEMPTS=$MAX_TASK_ATTEMPTS
-            export LOG_LEVEL=$LOG_LEVEL
-            export LOG_FORMAT=$LOG_FORMAT
-            export REAPER_INTERVAL_SECONDS=$REAPER_INTERVAL_SECONDS
-            export OTEL_EXPORTER_OTLP_ENDPOINT=$OTEL_EXPORTER_OTLP_ENDPOINT
-            export OTEL_SERVICE_NAME=$OTEL_SERVICE_NAME
-            export LISTEN_FALLBACK_SWEEP_SECONDS=$LISTEN_FALLBACK_SWEEP_SECONDS
-            export SHUTDOWN_TIMEOUT_SECONDS=$SHUTDOWN_TIMEOUT_SECONDS
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_DIR_VAR: ${{ vars.DEPLOY_DIR }}
+          IMAGE_REF: ${{ needs.build-image.outputs.image_ref }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
 
-            # Assumes target host has repository cloned at /opt/cronos
-            cd /opt/cronos
-            docker compose pull
-            docker compose up -d
+          host_re='^[A-Za-z0-9:][A-Za-z0-9._:-]*$'
+          user_re='^[A-Za-z_][A-Za-z0-9._-]*$'
+          if ! [[ "$DEPLOY_HOST" =~ $host_re ]]; then
+            echo "::error::DEPLOY_HOST is not a valid host name or address"
+            exit 1
+          fi
+          if ! [[ "$DEPLOY_USER" =~ $user_re ]]; then
+            echo "::error::DEPLOY_USER is not a valid user name"
+            exit 1
+          fi
+
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/cronos_deploy
+          printf 'Host cronos-target\n  HostName %s\n  User %s\n  Port 22\n  IdentityFile ~/.ssh/cronos_deploy\n  IdentitiesOnly yes\n  BatchMode yes\n  ConnectTimeout 15\n  ServerAliveInterval 15\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile ~/.ssh/cronos_known_hosts\n' \
+            "$DEPLOY_HOST" "$DEPLOY_USER" >> ~/.ssh/config
+          chmod 600 ~/.ssh/cronos_deploy ~/.ssh/config
+          touch ~/.ssh/cronos_known_hosts && chmod 600 ~/.ssh/cronos_known_hosts
+
+          dir="${DEPLOY_DIR_VAR:-/opt/cronos}"
+          dir_re='^/[A-Za-z0-9._/-]*$'
+          if ! [[ "$dir" =~ $dir_re ]] || ! [[ "$dir" =~ [^/] ]] || [[ "/$dir/" == *"/./"* ]] || [[ "/$dir/" == *"/../"* ]]; then
+            echo "::error::DEPLOY_DIR must be an absolute path of letters, digits, '.', '_', '-' and '/', not the root, without '.' or '..' segments (got: $dir)"
+            exit 1
+          fi
+          echo "Deployment directory: $dir"
+
+          image_re='^ghcr\.io/[a-z0-9._/-]+:[0-9a-f]{40}$'
+          actor_re='^[A-Za-z0-9-]+(\[bot\])?$'
+          if ! [[ "$IMAGE_REF" =~ $image_re ]]; then
+            echo "::error::image reference from Build Image is not ghcr.io/<lowercase path>:<40-hex commit SHA>"
+            exit 1
+          fi
+          if ! [[ "$GHCR_USER" =~ $actor_re ]]; then
+            echo "::error::github.actor is not a valid registry user name"
+            exit 1
+          fi
+
+          {
+            echo "dir=$dir"
+            echo "image_ref=$IMAGE_REF"
+            echo "ghcr_user=$GHCR_USER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Ship Deployment Bundle
+        if: steps.preflight.outputs.configured == 'true'
+        shell: bash
+        env:
+          DEPLOY_DIR: ${{ steps.conn.outputs.dir }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2029 # DEPLOY_DIR expands here on purpose; conn validated it, so single quotes keep it intact remotely
+          tar --owner=0 --group=0 -czf - docker-compose.yml deploy/compose.deploy.yml deploy/postgres/apply-migrations.sh migrations \
+            | ssh cronos-target "test -f '$DEPLOY_DIR/.env' || { echo '.env missing in $DEPLOY_DIR; create it from .env.example' >&2; exit 1; }; mkdir -p '$DEPLOY_DIR/deploy/postgres' && rm -rf '$DEPLOY_DIR/migrations' && tar -xzof - -C '$DEPLOY_DIR'"
+          echo "Bundle shipped to $DEPLOY_DIR"
+
+      - name: Log In to Registry on Target
+        id: login
+        if: steps.preflight.outputs.configured == 'true'
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ steps.conn.outputs.ghcr_user }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2029 # GHCR_USER, validated in conn, expands here on purpose and is single-quoted for the target
+          printf '%s' "$GHCR_TOKEN" | ssh cronos-target "docker login ghcr.io --username '$GHCR_USER' --password-stdin"
+
+      - name: Pull and Start
+        id: up
+        if: steps.preflight.outputs.configured == 'true'
+        shell: bash
+        env:
+          DEPLOY_DIR: ${{ steps.conn.outputs.dir }}
+          CRONOS_IMAGE: ${{ steps.conn.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          echo "Deploying image $CRONOS_IMAGE"
+          # shellcheck disable=SC2029 # DEPLOY_DIR and CRONOS_IMAGE (validated in conn) expand here on purpose; $(date +%s) is escaped to run on the target
+          ssh cronos-target "cd '$DEPLOY_DIR' && CRONOS_IMAGE='$CRONOS_IMAGE' docker compose -f docker-compose.yml -f deploy/compose.deploy.yml pull && CRONOS_IMAGE='$CRONOS_IMAGE' docker compose -f docker-compose.yml -f deploy/compose.deploy.yml up -d && printf 'UP_RETURNED_AT=%s\n' \"\$(date +%s)\"" | tee "$RUNNER_TEMP/up.log"
+          ts=$(grep -E '^UP_RETURNED_AT=[0-9]+$' "$RUNNER_TEMP/up.log" | tail -n1 | cut -d= -f2 || true)
+          if [ -z "$ts" ]; then
+            echo "::error::UP_RETURNED_AT marker missing"
+            exit 1
+          fi
+          echo "up_returned_at=$ts" >> "$GITHUB_OUTPUT"
+
+      - name: Log Out of Registry on Target
+        if: always() && steps.login.outcome != 'skipped'
+        shell: bash
+        run: ssh cronos-target docker logout ghcr.io
+
+      - name: Verify Deployment Health
+        id: verify
+        if: steps.preflight.outputs.configured == 'true'
+        shell: bash
+        env:
+          DEPLOY_DIR: ${{ steps.conn.outputs.dir }}
+          CRONOS_IMAGE: ${{ steps.conn.outputs.image_ref }}
+          UP_RETURNED_AT: ${{ steps.up.outputs.up_returned_at }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$UP_RETURNED_AT" =~ ^[0-9]+$ ]]; then
+            echo "::error::up_returned_at from Pull and Start is not a number"
+            exit 1
+          fi
+          {
+            printf "DIR='%s'\nCRONOS_IMAGE='%s'\nUP='%s'\n" "$DEPLOY_DIR" "$CRONOS_IMAGE" "$UP_RETURNED_AT"
+            cat <<'REMOTE'
+          cd "$DIR" || exit 1
+          C="docker compose -f docker-compose.yml -f deploy/compose.deploy.yml"
+          export CRONOS_IMAGE
+
+          # Port as Compose resolves ${API_PORT:-8080} from .env: last API_PORT line wins, quotes and
+          # inline comments stripped, empty means 8080. An invalid port fails now, not after 120 s.
+          resolve_api_port() {
+            line=$(grep -E '^[[:space:]]*(export[[:space:]]+)?API_PORT[[:space:]]*=' .env | tail -n 1 | tr -d '\r')
+            val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            case $val in
+              \"*) val=${val#\"}; val=${val%%\"*} ;;
+              \'*) val=${val#\'}; val=${val%%\'*} ;;
+              *) val=$(printf '%s' "$val" | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//') ;;
+            esac
+            if [ -z "$val" ]; then port=8080; return 0; fi
+            case $val in *[!0-9]*) return 1 ;; esac
+            val=$(printf '%s' "$val" | sed 's/^0*//')
+            if [ -z "$val" ] || [ "${#val}" -gt 5 ] || [ "$val" -gt 65535 ]; then return 1; fi
+            port=$val
+          }
+          if ! resolve_api_port; then
+            echo "::error::API_PORT in $DIR/.env is not a valid port"
+            exit 1
+          fi
+          echo "Probing http://127.0.0.1:$port/api/v1/health until $((UP + 120)) (target clock)"
+
+          errf=$(mktemp)
+          trap 'rm -f "$errf"' EXIT
+          deadline=$((UP + 120))
+          last='no probe started'
+          healthy=0
+          while :; do
+            now=$(date +%s)
+            [ "$now" -ge "$deadline" ] && break
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$port/api/v1/health" 2>"$errf") || true
+            if [ "$code" = "200" ]; then healthy=1; break; fi
+            if [ -s "$errf" ]; then last=$(tr '\n' ' ' < "$errf"); else last="HTTP $code"; fi
+            remaining=$((deadline - $(date +%s)))
+            [ "$remaining" -le 0 ] && break
+            if [ "$remaining" -lt 2 ]; then sleep "$remaining"; else sleep 2; fi
+          done
+
+          if [ "$healthy" -ne 1 ]; then
+            echo "::error::API not healthy within 120s; last probe: $last"
+            $C ps -a
+            exit 1
+          fi
+          echo "API healthy (HTTP 200) $(( $(date +%s) - UP ))s after up -d returned"
+
+          fail=0
+          api=$($C ps --status running -q cronos-api | wc -l)
+          workers=$($C ps --status running -q cronos-worker | wc -l)
+          if [ "$api" -ne 1 ]; then echo "::error::expected 1 running cronos-api container, found $api"; fail=1; fi
+          if [ "$workers" -ne 3 ]; then echo "::error::expected 3 running cronos-worker containers, found $workers"; fail=1; fi
+          for id in $($C ps -a -q cronos-api cronos-worker); do
+            got=$(docker inspect -f '{{.State.Running}} {{.Config.Image}}' "$id")
+            if [ "$got" != "true $CRONOS_IMAGE" ]; then
+              echo "::error::container $id is '$got', expected 'true $CRONOS_IMAGE'"
+              fail=1
+            fi
+          done
+          $C ps
+          exit "$fail"
+          REMOTE
+          } | ssh cronos-target sh -s

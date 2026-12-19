@@ -137,16 +137,86 @@ go test -v -tags=integration,concurrency -race ./...
 
 ## 6. How to Deploy
 
-Deployment is automated via GitHub Actions as defined in the **11_ci_cd_pipeline_configuration.yaml**.
+Build and deployment are automated by the GitHub Actions workflow `CI/CD`. Its authoritative definition is **11_ci_cd_pipeline_configuration.yaml**; `.github/workflows/ci.yml` is the installed copy, and the two must stay structurally identical.
 
-1. Pushing to the `main` branch triggers the `Cronos SDLC Pipeline`.
-2. The pipeline executes Linting (`golangci-lint`), Unit Tests, Integration & Concurrency Tests, Toxiproxy Chaos Tests, and Security/Dependency Scans (`govulncheck`, `gosec`).
-3. It builds and pushes the Docker image to the GitHub Container Registry (`ghcr.io/your_repository/cronos:latest`).
-4. Finally, it uses SSH to connect to a target host, injects production environment variables, and executes:
+### Pipeline
+
+The pipeline runs on every pull request against `main` and on every push to `main`. It has eight jobs:
+
+| Job | Runs after | Role |
+| :--- | :--- | :--- |
+| Lint & Static Analysis | — | gate: `golangci-lint` |
+| Unit Tests | Lint | gate: `go test -short -race` |
+| Integration & Concurrency Tests | Unit Tests | gate: applies `migrations/*_up.sql` to a PostgreSQL 18 service, runs the integration and concurrency suites, then the NFR-03 load step (1,000 submissions, all must return `201`) |
+| Chaos Tests | Integration | gate: chaos suite behind Toxiproxy |
+| Security & Dependency Scan | Chaos | gate: `govulncheck` and `gosec` |
+| API Contract Check | — (parallel) | gate: regenerates `api/` with the pinned generator (`swag init -d cmd/cronos,internal/api -g main.go -o api --outputTypes json,yaml`, version `v1.16.6`) and fails on any difference from the committed `api/swagger.json` and `api/swagger.yaml`, on any generator warning, or on any other file in `api/` |
+| Build Image | all six gates | builds the container image |
+| Deploy | Build | push to `main` only |
+
+Build runs only if all six gating jobs pass. On a pull request it builds the image without logging in to the registry, pushing a tag or writing the build cache ("built, not published" in the run summary). Deploy never runs for a pull request.
+
+A failed gate fails the run, but GitHub blocks the merge (Compliance §4) only when a branch-protection rule on `main` requires the gating checks: Lint & Static Analysis, Unit Tests, Integration & Concurrency Tests, Chaos Tests, Security & Dependency Scan, API Contract Check and Build Image. That rule is an Operator setting (repository Settings → Branches).
+
+### Published image
+
+On a push to `main` with all gates green, the image is pushed to the GitHub Container Registry as `ghcr.io/<owner>/<repo>`, lowercased (GHCR requires lowercase). For this repository that is `ghcr.io/djxray30/cronos-dev`. Each push writes two tags that point at the same digest:
+
+* `latest`, which moves with every green push to `main`;
+* the full 40-character commit SHA, which is never overwritten.
+
+The run summary lists both tags and the digest. To roll back, deploy the SHA tag of the previous green commit: re-run the Deploy job of that commit's pipeline run, or run the pull and `up -d` commands below on the target with that tag as `CRONOS_IMAGE`.
+
+### Deploy setup
+
+Deployment is configured with three repository secrets (Settings → Secrets and variables → Actions → Secrets):
+
+| Secret | Value |
+| :--- | :--- |
+| `DEPLOY_HOST` | host name or IP address of the target; SSH on port 22 |
+| `DEPLOY_USER` | login user on the target |
+| `DEPLOY_SSH_KEY` | private key (OpenSSH format) authorized for `DEPLOY_USER` |
+
+All three or none. With none set, Deploy runs only its preflight step and writes the notice *"Deployment is not configured: set the repository secrets DEPLOY_HOST, DEPLOY_USER and DEPLOY_SSH_KEY to enable it."* to the run summary; the run stays green. With one or two set, Deploy fails at preflight and names the missing secrets. Secret values are never printed.
+
+The deployment directory on the target comes from the repository variable `DEPLOY_DIR` (Settings → Secrets and variables → Actions → **Variables**), default `/opt/cronos`. It must be an absolute path of letters, digits, `.`, `_`, `-` and `/`, not `/` itself, without `.` or `..` segments. The directory must already contain the Operator's `.env`, created from `.env.example`; a deploy fails if it is missing.
+
+Target prerequisites:
+
+| Item | Requirement |
+| :--- | :--- |
+| OS | Linux with a POSIX `sh`, `tar`, `gzip` and `curl` |
+| Container engine | Docker Engine with the Compose plugin 2.24.4 or later |
+| SSH | `sshd` on port 22, reachable from GitHub-hosted runners; key-based login for `DEPLOY_USER` |
+| Permissions | `DEPLOY_USER` can run `docker` without `sudo` (member of the `docker` group) and can write the deployment directory |
+| Files | `<DEPLOY_DIR>/.env`, created by the Operator from `.env.example` |
+| Ports | `API_PORT` (default 8080) free on `127.0.0.1`, and the loopback ports 5432, 4317 and 16686 used by the Compose stack |
+
+The runner trusts the target's SSH host key on first use (`StrictHostKeyChecking accept-new`) within each run. Runners are ephemeral, so every run trusts the key it is first shown.
+
+If the package is private and the target cannot pull it, grant this repository access to the package (package settings → Manage Actions access).
+
+### What a deploy does
+
+On a push to `main` with the secrets set, Deploy runs these steps on the target over SSH, one connection per step:
+
+1. **Ship the bundle** into the deployment directory: `docker-compose.yml`, `deploy/compose.deploy.yml`, `deploy/postgres/apply-migrations.sh` and `migrations/` (replaced as a whole). Nothing else in the directory is touched; `.env` is never created or modified: this step only checks that it exists, and step 5 reads only `API_PORT` from it on the target.
+2. **Log in** to `ghcr.io` with the run's `GITHUB_TOKEN`, passed on stdin.
+3. **Pull and start** the image this run published, through the override file `deploy/compose.deploy.yml`, which replaces the services' local build with `CRONOS_IMAGE`:
+
    ```bash
-   docker compose pull
-   docker compose up -d
+   CRONOS_IMAGE=ghcr.io/djxray30/cronos-dev:<commit-sha> docker compose -f docker-compose.yml -f deploy/compose.deploy.yml pull
+   CRONOS_IMAGE=ghcr.io/djxray30/cronos-dev:<commit-sha> docker compose -f docker-compose.yml -f deploy/compose.deploy.yml up -d
    ```
+
+4. **Log out** of `ghcr.io`, whether or not the previous steps succeeded.
+5. **Verify health** on the target: `GET http://127.0.0.1:<API_PORT>/api/v1/health`, with `API_PORT` read from the target's `.env` (default 8080), every 2 seconds for up to 120 seconds after `up -d` returns. On the first `200` it also checks that exactly 1 `cronos-api` and 3 `cronos-worker` containers are running the deployed image. If no `200` arrives in time, the job fails with the last probe result and the output of `docker compose … ps -a`.
+
+Only one deploy runs at a time. A deploy that starts while another is running waits for it and is never cancelled; if several are waiting, only the newest one runs.
+
+### Runtime configuration
+
+The deployed services take their configuration only from `<DEPLOY_DIR>/.env` on the target, maintained by the Operator; the pipeline does not set or override any runtime variable.
 
 ### Schema Migrations and Rollback Strategy
 
@@ -156,6 +226,8 @@ If a deployment fails during schema migration, the explicit manual rollback proc
 2. Revert the binary deployment to the previous stable Docker image tag.
 3. Manually execute the `down` migration script (`N_down.sql`) against the production Datastore to revert schema state.
 4. Verify system health via `GET /api/v1/health`.
+
+The Datastore's init hook applies `migrations/*_up.sql` only when the `pgdata` volume is empty, so a deploy that ships a new migration (`002` and later) to an existing target does not apply it; apply it with the manual procedure in section 4.
 
 ---
 

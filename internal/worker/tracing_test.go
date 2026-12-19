@@ -59,6 +59,19 @@ func spansNamed(rec *tracetest.SpanRecorder, name string) []sdktrace.ReadOnlySpa
 	return out
 }
 
+// waitForEndedSpans blocks until at least n spans named name have ended. A renewal's statement is
+// sent before its span ends, so tests that assert an outcome wait for the span itself.
+func waitForEndedSpans(t *testing.T, rec *tracetest.SpanRecorder, name string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(waitBound)
+	for len(spansNamed(rec, name)) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d %q spans ended within %v, want %d (all: %v)", len(spansNamed(rec, name)), name, waitBound, n, spanNames(rec))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func oneSpanNamed(t *testing.T, rec *tracetest.SpanRecorder, name string) sdktrace.ReadOnlySpan {
 	t.Helper()
 	spans := spansNamed(rec, name)
@@ -261,6 +274,9 @@ func TestTracing_RenewalRenewed(t *testing.T) {
 	cancel, result := h.startClaimed(t)
 	h.tick(t, 1)
 	h.tick(t, 2)
+	// Releasing the step ends the lease; renewal 2 must have finished first, or its span records
+	// the cancellation instead of the renewal.
+	waitForEndedSpans(t, rec, tracing.SpanLeaseRenewal, 2)
 	close(h.step.release)
 	stopAndRequireNil(t, cancel, result)
 	spans := spansNamed(rec, tracing.SpanLeaseRenewal)

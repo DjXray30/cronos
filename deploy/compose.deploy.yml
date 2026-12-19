@@ -1,0 +1,16 @@
+# Deploy override for docker-compose.yml, applied by the pipeline's Deploy job on the target:
+#   CRONOS_IMAGE=ghcr.io/<owner>/<repo>:<commit-sha> \
+#     docker compose -f docker-compose.yml -f deploy/compose.deploy.yml pull|up -d
+# cronos-api and cronos-worker run the published CRONOS_IMAGE instead of building; everything
+# else comes from docker-compose.yml and the target's .env. Always the second -f, never alone.
+# Compose refuses any command (even `ps`) while CRONOS_IMAGE is unset or empty. Merging can't
+# drop the inherited `build:` by omission, hence `!reset`, which needs Compose 2.24.4 or later.
+services:
+  cronos-api:
+    image: ${CRONOS_IMAGE:?CRONOS_IMAGE must name the published image}
+    pull_policy: always
+    build: !reset null
+  cronos-worker:
+    image: ${CRONOS_IMAGE:?CRONOS_IMAGE must name the published image}
+    pull_policy: always
+    build: !reset null
