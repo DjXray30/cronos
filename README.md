@@ -523,7 +523,6 @@ At the default `LOG_LEVEL=info`, `cronos-worker` writes no line with a succeeded
 
 For more detail, see the documents in `docs/`:
 
-- [docs/docs_index.md](docs/docs_index.md): a map of every project document.
 - [docs/02_product_vision_brief.md](docs/02_product_vision_brief.md): why Cronos exists, and what it leaves out.
 - [docs/05_system_architecture_design.md](docs/05_system_architecture_design.md): the design in depth.
 - [docs/09_environment_configuration_template.md](docs/09_environment_configuration_template.md): configuration for each environment.

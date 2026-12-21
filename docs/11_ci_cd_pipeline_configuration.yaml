@@ -235,7 +235,8 @@ jobs:
           fi
 
   chaos-tests:
-    # Traced: NFR-01, NFR-02, NFR-09, NFR-10, NFR-11
+    # Starts PostgreSQL behind a Toxiproxy proxy and runs the chaos-tagged tests. No test file
+    # carries the chaos build tag, so this job runs only the untagged tests.
     name: Chaos Tests
     runs-on: ubuntu-latest
     needs: integration-and-concurrency-tests
@@ -352,8 +353,9 @@ jobs:
           args: ./...
 
   api-contract-check:
-    # Traced: ADR (d), Art. X.7. Regenerates api/ with the pinned swag and fails on any drift, or
-    # on any file in api/ other than the two contract files. Runs in parallel with the chain.
+    # The API contract is generated from code annotations and never hand-edited. Regenerates api/
+    # with the pinned swag and fails on any drift, or on any file in api/ other than the two
+    # contract files. Runs in parallel with the chain.
     name: API Contract Check
     runs-on: ubuntu-latest
     steps:
@@ -409,7 +411,7 @@ jobs:
           exit "$failed"
 
   build-image:
-    # Traced: FR-14 (S-28). Builds the image on every run; pushes latest and the commit SHA tag
+    # Traced: NFR-07. Builds the image on every run; pushes latest and the commit SHA tag
     # (one digest) and the registry build cache only on a push to main. No registry write otherwise.
     name: Build Image
     runs-on: ubuntu-latest
@@ -485,7 +487,7 @@ jobs:
           fi
 
   deploy:
-    # Traced: NFR-07; FR-15..FR-19 (S-28). Push to main only. Without the three deploy secrets the
+    # Traced: NFR-07. Push to main only. Without the three deploy secrets the
     # job only records a notice. Otherwise it ships the Compose bundle over SSH, starts the image
     # this run published, and verifies the API on the target's loopback within 120 s. The host,
     # user and key are read by one step only and never printed; one deploy runs at a time.
