@@ -14,8 +14,8 @@ import (
 	"cronos/internal/workflow"
 )
 
-// sc003Payload is one JSON object serialized to exactly 1,024 bytes.
-func sc003Payload(t *testing.T) json.RawMessage {
+// timingPayload is one JSON object serialized to exactly 1,024 bytes.
+func timingPayload(t *testing.T) json.RawMessage {
 	t.Helper()
 	const size = 1024
 	prefix, suffix := `{"data":"`, `"}`
@@ -26,12 +26,12 @@ func sc003Payload(t *testing.T) json.RawMessage {
 	return p
 }
 
-// TestInsert_SC003Timing reports insertion medians against the SC-003 targets.
+// TestInsert_Timing reports insertion medians against the insertion time targets.
 // It is a reported measurement: it fails only on correctness, never on elapsed time.
-func TestInsert_SC003Timing(t *testing.T) {
+func TestInsert_Timing(t *testing.T) {
 	db, _ := newTestDB(t)
 	ctx := testContext(t)
-	payload := sc003Payload(t)
+	payload := timingPayload(t)
 
 	type shape struct {
 		name  string
@@ -80,9 +80,9 @@ func TestInsert_SC003Timing(t *testing.T) {
 			if median >= target {
 				result = "MISSED"
 			}
-			fmt.Printf("SC-003 median: shape=%s n=%d median=%s target=%s %s\n", s.name, n, median, target, result)
+			fmt.Printf("store insertion median: shape=%s n=%d median=%s target=%s %s\n", s.name, n, median, target, result)
 			if result == "MISSED" {
-				fmt.Printf("::warning title=SC-003 target missed::%s N=%d median=%s target=%s\n", s.name, n, median, target)
+				fmt.Printf("::warning title=Store insertion target missed::%s N=%d median=%s target=%s\n", s.name, n, median, target)
 			}
 			fmt.Fprintf(&summary, "| %s | %d | %s | %s | %s |\n", s.name, n, median, target, result)
 		}
@@ -94,7 +94,7 @@ func TestInsert_SC003Timing(t *testing.T) {
 			t.Fatalf("open step summary: %v", err)
 		}
 		defer f.Close()
-		if _, err := f.WriteString("### SC-003 store insertion medians\n\n" + summary.String()); err != nil {
+		if _, err := f.WriteString("### Store insertion medians\n\n" + summary.String()); err != nil {
 			t.Fatalf("write step summary: %v", err)
 		}
 	}

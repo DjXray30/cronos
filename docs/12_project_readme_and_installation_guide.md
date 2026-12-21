@@ -1,6 +1,6 @@
 # Cronos
 
-**Pitch:** A dependency-aware, distributed work-coordination engine that guarantees at-least-once execution of interdependent tasks without centralized orchestration bottlenecks or double-execution faults.
+**Summary:** A dependency-aware, distributed work-coordination engine that guarantees at-least-once execution of interdependent tasks without centralized orchestration bottlenecks or double-execution faults.
 
 ---
 
@@ -115,7 +115,7 @@ You can verify the Datastore is ready by checking `pg_isready -h localhost -p 54
 
 ## 5. How to Run the Test Suite
 
-The test strategy strictly targets correctness, distributed concurrency safety, and the deterministic nature of state transitions. Due to the solo-developer constraint, testing relies on Go's standard tooling against a PostgreSQL that `DATABASE_URL` names; the full test plan is `10_test_plan_and_test_cases.md`.
+The test strategy strictly targets correctness, distributed concurrency safety, and the deterministic nature of state transitions. To keep the toolchain simple, testing relies on Go's standard tooling against a PostgreSQL that `DATABASE_URL` names; the full test plan is `10_test_plan_and_test_cases.md`.
 
 **Run Unit Tests:**
 Validates pure functions, acyclic dependency verification (cycle-detection algorithm), and payload validation.
@@ -158,7 +158,7 @@ A failing gate blocks the deploy, and it blocks the merge when a branch-protecti
 
 ### Published image
 
-On a push to `main` with all gates green, the image is pushed to the GitHub Container Registry as `ghcr.io/<owner>/<repo>`, lowercased (GHCR requires lowercase). For this repository that is `ghcr.io/djxray30/cronos-dev`. Each push writes two tags that point at the same digest:
+On a push to `main` with all gates green, the image is pushed to the GitHub Container Registry as `ghcr.io/<owner>/<repo>`, lowercased (GHCR requires lowercase). For this repository that is `ghcr.io/djxray30/cronos`. Each push writes two tags that point at the same digest:
 
 - `latest`, which moves with every green push to `main`;
 - the full 40-character commit SHA, which is never overwritten.
@@ -203,8 +203,8 @@ On a push to `main` with the secrets set, Deploy runs these steps on the target 
 3. **Pull and start** the image this run published, through the override file `deploy/compose.deploy.yml`, which replaces the services' local build with `CRONOS_IMAGE`:
 
    ```bash
-   CRONOS_IMAGE=ghcr.io/djxray30/cronos-dev:<commit-sha> docker compose -f docker-compose.yml -f deploy/compose.deploy.yml pull
-   CRONOS_IMAGE=ghcr.io/djxray30/cronos-dev:<commit-sha> docker compose -f docker-compose.yml -f deploy/compose.deploy.yml up -d
+   CRONOS_IMAGE=ghcr.io/djxray30/cronos:<commit-sha> docker compose -f docker-compose.yml -f deploy/compose.deploy.yml pull
+   CRONOS_IMAGE=ghcr.io/djxray30/cronos:<commit-sha> docker compose -f docker-compose.yml -f deploy/compose.deploy.yml up -d
    ```
 
 4. **Log out** of `ghcr.io`, whether or not the previous steps succeeded.
@@ -239,10 +239,4 @@ For a complete breakdown of all configuration variables, allowable types, defaul
 
 ## 8. Current Status and Milestone Roadmap
 
-The milestones, their planned day ranges and their delivery status are kept in one place: the 60-Day Milestone Roadmap of `02_product_vision_brief.md`.
-
----
-
-## 9. Portfolio Positioning
-
-Cronos demonstrates advanced distributed systems engineering by solving the decentralized task coordination problem using lease-based concurrency control, optimistic locking, and reactive PostgreSQL `LISTEN`/`NOTIFY` task acquisition. It highlights competencies in designing fault-tolerant architectures, implementing idempotent state machines over transactional datastores, and concurrent task coordination through application-layer decentralization, explicitly championing leveraging robust RDBMS transactional guarantees to eliminate complex external lock managers (e.g., Redis/Zookeeper). It operates robust fault-recovery mechanisms including `SIGTERM`/`SIGINT` graceful shutdown and heartbeat-derived `context.Context` cancellation. OpenTelemetry distributed tracing (Jaeger) visually proves concurrent execution of branch tasks. The CI pipeline provisions Toxiproxy for deterministic network-fault (chaos) tests, though no test in the repository drives it yet.
+The milestones and their delivery status are kept in one place: the Milestone Roadmap of `02_product_vision_brief.md`.

@@ -40,7 +40,7 @@ func findCycle(prereqs [][]int) (int, bool) {
 	state := make([]visitState, len(prereqs))
 
 	// Recursion depth is bounded by the Task count, which the node-count
-	// check caps at maxNodeCount (R-05).
+	// check caps at maxNodeCount.
 	var visit func(i int) (int, bool)
 	visit = func(i int) (int, bool) {
 		state[i] = visiting
@@ -279,7 +279,7 @@ The Worker runs this statement inside the terminal commit of §6, after the Work
 
 ## 8. Reactive Task Acquisition via LISTEN/NOTIFY (FR-13, NFR-11)
 
-To demonstrate advanced PostgreSQL IPC and eliminate inefficient active polling, Workers acquire tasks reactively:
+To eliminate inefficient active polling, Workers acquire tasks reactively:
 
 **NOTIFY on Eligibility Transition:**
 Whenever a Task becomes `Eligible` (Workflow submission, DAG evaluation, retry commit or Reaper reclaim) and whenever a retried Task's backoff elapses (BackoffScheduler), the statement that does it issues `pg_notify` on the channel `task_eligible` with the Task id as the payload:
@@ -317,7 +317,7 @@ Each Task's webhook execution runs under a `context.Context` derived, with `cont
 
 ## 11. Robust Worker HTTP Client
 
-To maximize fault-recovery signal and resilience when Workers execute outgoing webhooks (NFR-09), the Worker Daemon implements a robust Go HTTP client (`webhookSender` in `internal/worker`) with the following capabilities:
+To maximize resilience when Workers execute outgoing webhooks (NFR-09), the Worker Daemon implements a robust Go HTTP client (`webhookSender` in `internal/worker`) with the following capabilities:
 1. **Webhook Description:** A Task's `payload` describes the request as a JSON object whose only members are `url` (required: an absolute `http` or `https` URL with a host and a valid port), `method` (default `POST`), `headers` and `body`, each at most once. `method` MUST be exactly `GET`, `POST`, `PUT`, `PATCH` or `DELETE`, in upper case. `headers` MUST be an object of string values; each name MUST be an RFC 9110 token, unique ignoring case, and not `Host`, `Content-Length`, `Transfer-Encoding` or `Connection`, which `net/http` derives from the request; each value MAY hold only horizontal tab, space and the bytes 0x21–0x7E and 0x80–0xFF, with no space or tab at either end. `body` may be any JSON value, `null` included, and is sent as written. The empty object `{}`, which is also what an omitted payload is stored as, is a no-op that succeeds without sending a request. A payload that breaks these rules is a permanent failure. `Content-Type: application/json` is added when there is a body, and Basic authentication from the URL's user information, each only if the payload sets no such header. The payload, URL, headers and body are never logged.
 2. **Context-Aware Timeouts:** Every request is wrapped in the heartbeat-derived `context.Context`, ensuring that if a Lease is lost, the outgoing HTTP request is immediately cancelled. Each try MUST complete within 30 seconds, from dial to the end of the body read.
 3. **Jittered Exponential Backoff:** Network failures and HTTP 5xx responses (500 to 599) are retried within one execution before the failure reaches the Datastore-level retry of §6. One execution MUST NOT send more than 4 tries. The nominal waits before retries 1, 2 and 3 are 1 s, 2 s and 4 s, each drawn uniformly from [nominal/2, nominal]. Redirects are not followed: a 3xx is the final answer. Any other non-2xx status, including a 3xx, a 4xx or one above 599, is a permanent failure and is not retried.

@@ -53,12 +53,12 @@ flowchart LR
     workers -->|"OTLP traces"| jaeger
 ```
 
-- **Roles.** `cronos --role=api` runs the API Gateway and `cronos --role=worker` runs a Worker. Any other value, or none, exits with an error. All four Cronos containers run the same image.
-- **Submission.** The API Gateway validates a Workflow and stores it with its Tasks in one transaction. Tasks without prerequisites become `Eligible`, and the rest wait as `Pending`.
-- **Acquisition.** Workers wait on `LISTEN task_eligible` and wake on `NOTIFY`. A fallback sweep every `LISTEN_FALLBACK_SWEEP_SECONDS` catches a notification that went missing.
-- **Leases.** A Worker claims a Task with `SELECT … FOR UPDATE SKIP LOCKED`, so two Workers never take the same one. It renews the Lease by heartbeat while the Task runs, and its commit succeeds only if the Lease is still its own. A Worker that loses its Lease stops the Task and does not commit.
-- **Inside each Worker.** The Active Reaper returns to `Eligible` any Task whose Lease has lapsed. The BackoffScheduler wakes Workers when a retried Task's backoff is over. DAG evaluation makes a Task `Eligible` once its prerequisites have succeeded, and marks its dependents and Workflow `Failed` when it fails its last attempt.
-- **Shutdown.** On `SIGTERM` or `SIGINT` a Worker stops claiming and gives its running Task up to `SHUTDOWN_TIMEOUT_SECONDS` to finish.
+- **Roles:** `cronos --role=api` runs the API Gateway and `cronos --role=worker` runs a Worker. Any other value, or none, exits with an error. All four Cronos containers run the same image.
+- **Submission:** The API Gateway validates a Workflow and stores it with its Tasks in one transaction. Tasks without prerequisites become `Eligible`, and the rest wait as `Pending`.
+- **Acquisition:** Workers wait on `LISTEN task_eligible` and wake on `NOTIFY`. A fallback sweep every `LISTEN_FALLBACK_SWEEP_SECONDS` catches a notification that went missing.
+- **Leases:** A Worker claims a Task with `SELECT … FOR UPDATE SKIP LOCKED`, so two Workers never take the same one. It renews the Lease by heartbeat while the Task runs, and its commit succeeds only if the Lease is still its own. A Worker that loses its Lease stops the Task and does not commit.
+- **Workers:** The Active Reaper returns to `Eligible` any Task whose Lease has lapsed. The BackoffScheduler wakes Workers when a retried Task's backoff is over. DAG evaluation makes a Task `Eligible` once its prerequisites have succeeded, and marks its dependents and Workflow `Failed` when it fails its last attempt.
+- **Shutdown:** On `SIGTERM` or `SIGINT` a Worker stops claiming and gives its running Task up to `SHUTDOWN_TIMEOUT_SECONDS` to finish.
 
 ## Quick Start
 
@@ -75,11 +75,11 @@ The commands are for a POSIX shell (Linux, macOS). On Windows, use WSL or Git Ba
 Clone the repository and enter it, unless you already have a clone:
 
 ```bash
-git clone https://github.com/DjXray30/cronos-dev.git
+git clone https://github.com/DjXray30/cronos.git
 ```
 
 ```bash
-cd cronos-dev
+cd cronos
 ```
 
 Compose will not start without a `.env` file at the repository root. Create one from the example:
@@ -380,20 +380,9 @@ docker-compose.yml    Local stack: PostgreSQL, Jaeger, one API Gateway, three Wo
 .golangci.yml         Linter configuration
 go.mod, go.sum        Go module and dependency checksums
 README.md             This file
+LICENSE               Apache License 2.0
 .dockerignore, .gitattributes, .gitignore
                       Build and Git housekeeping
-```
-
-The rest is development-process tooling and its records. None of it is needed to build, run or test Cronos.
-
-```text
-.acm/                 Records of the spec-review loop
-.claude/              Agent skills that run Spec Kit
-.specify/             Spec Kit templates and the engineering constitution
-acm/                  Python CLI that drives the spec-review loop
-specs/                One specification directory per slice
-main.py, pyproject.toml
-                      Entry point and packaging for acm
 ```
 
 ## Tests
@@ -473,7 +462,7 @@ Nothing is published or deployed until every check has passed. The pipeline, [`.
 The checks run in order: Lint & Static Analysis → Unit Tests → Integration & Concurrency Tests → Chaos Tests → Security & Dependency Scan, with API Contract Check alongside. Build Image waits for all six, and Deploy follows it.
 
 - On a pull request, Build Image builds the image without pushing it, and Deploy does not run.
-- On a push to `main`, Build Image publishes `ghcr.io/djxray30/cronos-dev`, tagged `latest` and with the full commit SHA, and then Deploy runs.
+- On a push to `main`, Build Image publishes `ghcr.io/djxray30/cronos`, tagged `latest` and with the full commit SHA, and then Deploy runs.
 - Deploy needs three repository secrets, `DEPLOY_HOST`, `DEPLOY_USER` and `DEPLOY_SSH_KEY`. With none set, it records a notice and the run stays green. With one or two, it fails at preflight and names the missing ones.
 
 Preparing a target and the deploy itself are described in [How to Deploy](docs/12_project_readme_and_installation_guide.md#6-how-to-deploy).
@@ -531,4 +520,4 @@ For more detail, see the documents in `docs/`:
 
 ## License
 
-No license has been chosen yet. Until one is, the code is shared for reading only, and no rights to use, copy or modify it are granted.
+Copyright 2026 djxray30. Cronos is licensed under the [Apache License, Version 2.0](LICENSE).

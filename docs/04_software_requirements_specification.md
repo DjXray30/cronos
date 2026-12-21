@@ -2,7 +2,7 @@
 
 ## 1. Scope Statement
 
-This document defines the Software Requirements Specification (SRS) for Cronos, a decentralized, dependency-aware work-coordination engine. The system guarantees at-least-once execution of interdependent tasks without centralized orchestration bottlenecks or double-execution faults. The scope encompasses a robust, production-grade MVP achievable by a single developer within a 60-day portfolio deadline. It strictly targets single-cluster deployments, omitting enterprise-scale features like dynamic auto-scaling, multi-tenancy, AuthN/AuthZ, and custom message brokers in favor of standard relational database concurrency control.
+This document defines the Software Requirements Specification (SRS) for Cronos, a decentralized, dependency-aware work-coordination engine. The system guarantees at-least-once execution of interdependent tasks without centralized orchestration bottlenecks or double-execution faults. The scope encompasses a robust, production-grade MVP. It strictly targets single-cluster deployments, omitting enterprise-scale features like dynamic auto-scaling, multi-tenancy, AuthN/AuthZ, and custom message brokers in favor of standard relational database concurrency control.
 
 ## 2. Canonical Glossary
 
@@ -86,7 +86,7 @@ This document defines the Software Requirements Specification (SRS) for Cronos, 
 
 ### Performance and Scalability
 
-- **NFR-03:** The system shall coordinate and execute a Workflow of 1,000 Tasks across 5 concurrent local Worker processes in under 60 seconds, maintaining a p95 API latency of < 200ms for submission validation. (Target sized for a solo portfolio deployment).
+- **NFR-03:** The system shall coordinate and execute a Workflow of 1,000 Tasks across 5 concurrent local Worker processes in under 60 seconds, maintaining a p95 API latency of < 200ms for submission validation. (Target sized for a local single-node deployment).
 - **NFR-12:** The system shall exhibit zero double-execution faults during a 2-hour stress test with 10 Workers competing for 100 highly-eligible Tasks.
 
 ### Observability
